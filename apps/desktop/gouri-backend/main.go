@@ -5,9 +5,11 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -16,7 +18,10 @@ import (
 	"github.com/choism4/gouri/pkg/core"
 	"github.com/choism4/gouri/pkg/ipc"
 	"github.com/choism4/gouri/pkg/plugin"
+	"github.com/choism4/gouri/pkg/plugin/deep_link"
 	"github.com/choism4/gouri/pkg/plugin/notification"
+	"github.com/choism4/gouri/pkg/plugin/updater"
+	"github.com/choism4/gouri/pkg/plugin/window_state"
 	"github.com/choism4/gouri/pkg/protocol"
 	gourirt "github.com/choism4/gouri/pkg/runtime"
 )
@@ -251,7 +256,23 @@ func main() {
 
 	smokeMode := hasSmokeTestArg(os.Args[1:]) || isEnvTruthy(os.Getenv("GOURI_SMOKE_TEST"))
 	verifyMode := isEnvTruthy(os.Getenv("GOURI_VERIFY_PROBE"))
-	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+
+	homeDir, _ := os.UserHomeDir()
+	apiarkDir := filepath.Join(homeDir, ".apiark")
+	var logOut io.Writer = os.Stderr
+	if rotLog, lErr := newRotatingLogWriter(filepath.Join(apiarkDir, "logs"), os.Stderr); lErr == nil {
+		logOut = rotLog
+		defer rotLog.Close()
+	}
+	logger := slog.New(slog.NewJSONHandler(logOut, nil))
+
+	defer func() {
+		if rec := recover(); rec != nil {
+			writePanicCrashReport(apiarkDir, rec)
+			logger.Error("unhandled_panic", "panic", fmt.Sprintf("%v", rec))
+			panic(rec)
+		}
+	}()
 
 	timeout := 5 * time.Second
 	if smokeMode {
@@ -284,8 +305,10 @@ func main() {
 	}
 	cfg.Assets = distFS
 
-	backend := NewMigratedBackend("")
+	backend := NewMigratedBackend(apiarkDir)
+	policy := buildApiArkIPCPolicy(smokeMode || verifyMode)
 	router := ipc.NewRouter()
+	router.SetPolicy(policy)
 	binaries := ipc.NewBinaryRegistry()
 	if err := RegisterMigratedCommands(router, backend); err != nil {
 		logger.Error("register_migrated_commands_failed", "error", err.Error())
@@ -294,8 +317,8 @@ func main() {
 
 	var protoOpts []protocol.RouterOption
 	var localRoots []string
-	if homeDir, homeErr := os.UserHomeDir(); homeErr == nil && strings.TrimSpace(homeDir) != "" {
-		localRoots = append(localRoots, homeDir)
+	if strings.TrimSpace(backend.apiarkDir) != "" {
+		localRoots = append(localRoots, backend.apiarkDir)
 	}
 	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
 		localRoots = append(localRoots, tmpDir)
@@ -310,10 +333,19 @@ func main() {
 		os.Exit(1)
 	}
 
+	deepLinkPlugin := deep_link.New(
+		deep_link.WithIdentifier(cfg.Identifier),
+		deep_link.WithAppName(cfg.ProductName),
+		deep_link.WithSchemes("apiark"),
+		deep_link.WithStartupArgs(os.Args[1:]),
+	)
+
 	opts := []gourirt.AppOption{
 		gourirt.WithLogger(logger),
 		gourirt.WithInitScript(ipc.BridgeScript()),
 		gourirt.WithMenu(core.DefaultMenu(cfg.ProductName)),
+		gourirt.WithIPCPolicy(policy),
+		gourirt.WithOnOpenURLs(deepLinkPlugin.HandleOpenURLs),
 		gourirt.WithRouter(func(ctx context.Context, raw []byte) (string, error) {
 			resp := router.HandleRaw(ctx, raw)
 			return ipc.FormatResolveJS(resp)
@@ -363,14 +395,69 @@ func main() {
 		return nil
 	})
 
+	allowedDirs := apiarkAllowedDirs(backend.apiarkDir, cfg.Identifier)
 	windowController, _ := app.(plugin.WindowController)
-	if err := plugin.RegisterAllOnRouter(router, plugin.WithAppConfig(cfg), plugin.WithWindowController(windowController)); err != nil {
+	if err := plugin.RegisterAllOnRouter(
+		router,
+		plugin.WithAppConfig(cfg),
+		plugin.WithWindowController(windowController),
+		plugin.WithAllowedDirs(allowedDirs...),
+		plugin.WithShellAllowFileScheme(false),
+		plugin.WithOpenerAllowFileScheme(false),
+	); err != nil {
 		logger.Error("register_plugins_failed", "error", err.Error())
+		os.Exit(1)
+	}
+	if err := wrapRestrictedOpenHandlers(router, allowedDirs); err != nil {
+		logger.Error("wrap_restricted_open_failed", "error", err.Error())
 		os.Exit(1)
 	}
 	if err := notification.New().RegisterOnRouter(router); err != nil {
 		logger.Error("register_notification_plugin_failed", "error", err.Error())
 		os.Exit(1)
+	}
+
+	deepLinkPlugin.SetApp(app)
+	if err := deepLinkPlugin.RegisterOnRouter(router); err != nil {
+		logger.Error("register_deeplink_plugin_failed", "error", err.Error())
+		os.Exit(1)
+	}
+
+	if cfg.Plugins != nil && cfg.Plugins.Updater != nil {
+		updaterOpts := []updater.Option{
+			updater.WithApp(app),
+			updater.WithConfig(updater.Config{
+				Endpoints:      cfg.Plugins.Updater.Endpoints,
+				PublicKey:      cfg.Plugins.Updater.PubKey,
+				CurrentVersion: cfg.Version,
+			}),
+		}
+		if bundlePath := updater.CurrentAppBundlePath(); bundlePath != "" {
+			updaterOpts = append(updaterOpts, updater.WithInstaller(updater.NewBundleInstaller(bundlePath, true)))
+		}
+		updaterPlugin := updater.New(updaterOpts...)
+		if err := updaterPlugin.RegisterOnRouter(router); err != nil {
+			logger.Error("register_updater_plugin_failed", "error", err.Error())
+			os.Exit(1)
+		}
+	}
+
+	wsPlugin := window_state.New(
+		window_state.WithAppIdentifier(cfg.Identifier),
+		window_state.WithWindowController(windowController),
+	)
+	if err := wsPlugin.RegisterOnRouter(router); err != nil {
+		logger.Error("register_window_state_plugin_failed", "error", err.Error())
+		os.Exit(1)
+	}
+	// Restore persisted maximized window state on startup (matching src-tauri/src/lib.rs)
+	if !smokeMode {
+		_ = wsPlugin.RestoreState(core.DefaultWindowLabel, window_state.FlagAll)
+		if persisted, pErr := backend.LoadPersistedState(context.Background()); pErr == nil && persisted.WindowState != nil && persisted.WindowState.Maximized {
+			if stCtrl, ok := app.(plugin.WindowStateController); ok {
+				_ = stCtrl.MaximizeWindow(core.DefaultWindowLabel)
+			}
+		}
 	}
 
 	if verifyMode {

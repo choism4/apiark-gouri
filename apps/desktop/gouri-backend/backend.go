@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/choism4/gouri/pkg/ipc"
 	"github.com/choism4/gouri/pkg/migrate"
+	"google.golang.org/grpc"
 )
 
 const apiarkVersion = "0.4.6"
@@ -30,13 +32,8 @@ type MigratedBackend struct {
 	licenseMu sync.Mutex
 	license   LicenseStatus
 
-	historyMu sync.Mutex
-	history   []HistoryEntry
-	nextHist  int64
-
-	auditMu   sync.Mutex
-	auditLogs []AuditEntry
-	nextAudit int64
+	historyDB *sqliteHistoryDB
+	auditDB   *sqliteAuditDB
 
 	cookieMu sync.Mutex
 	cookies  map[string][]CookieJarEntry // collectionPath -> cookies
@@ -53,8 +50,10 @@ type MigratedBackend struct {
 	mqttMu    sync.Mutex
 	mqttConns map[string]*mqttClientHandle
 
-	grpcMu     sync.Mutex
-	grpcProtos map[string]*parsedProtoSchema
+	grpcMu      sync.Mutex
+	grpcProtos  map[string]*grpcProtoBundle
+	grpcConns   map[string]*grpc.ClientConn
+	grpcCancels map[string][]context.CancelFunc
 
 	mockMu      sync.Mutex
 	mockServers map[string]*mockServerHandle
@@ -80,6 +79,9 @@ type MigratedBackend struct {
 
 	pluginMu      sync.Mutex
 	pluginEnabled map[string]bool
+
+	globalsMu     sync.Mutex
+	scriptGlobals map[string]string
 }
 
 type oauthTokenRecord struct {
@@ -117,16 +119,23 @@ func NewMigratedBackend(baseDir string) *MigratedBackend {
 		wsConns:       make(map[string]*wsConnHandle),
 		sseConns:      make(map[string]func()),
 		mqttConns:     make(map[string]*mqttClientHandle),
-		grpcProtos:    make(map[string]*parsedProtoSchema),
+		grpcProtos:    make(map[string]*grpcProtoBundle),
+		grpcConns:     make(map[string]*grpc.ClientConn),
+		grpcCancels:   make(map[string][]context.CancelFunc),
 		mockServers:   make(map[string]*mockServerHandle),
 		monitors:      make(map[string]*monitorHandle),
 		monitorRes:    make(map[string][]MonitorResult),
 		watchers:      make(map[string]chan struct{}),
 		termSessions:  make(map[string]*ptySession),
 		pluginEnabled: make(map[string]bool),
+		scriptGlobals: make(map[string]string),
 	}
-	b.loadHistoryFromDisk()
-	b.loadAuditFromDisk()
+	if hdb, err := openHistoryDB(filepath.Join(baseDir, "data.db")); err == nil {
+		b.historyDB = hdb
+	}
+	if adb, err := openAuditDB(filepath.Join(baseDir, "audit.db")); err == nil {
+		b.auditDB = adb
+	}
 	b.loadPluginStatesFromDisk()
 	return b
 }

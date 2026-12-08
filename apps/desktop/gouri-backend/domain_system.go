@@ -12,9 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
-	"unsafe"
 )
 
 // ── Git Commands ──
@@ -190,12 +188,7 @@ func (b *MigratedBackend) GitInit(ctx context.Context, args GitCollectionArgs) (
 	return strings.TrimSpace(out), err
 }
 
-// ── Terminal PTY (Zero-Cgo macOS /dev/ptmx + ioctl) ──
-
-type ptySession struct {
-	master *os.File
-	cmd    *exec.Cmd
-}
+// ── Terminal PTY (Cross-OS: Darwin, Linux, Windows ConPTY) ──
 
 type TerminalCreateArgs struct {
 	ID   string  `json:"id"`
@@ -219,51 +212,6 @@ type TerminalCloseArgs struct {
 	ID string `json:"id"`
 }
 
-// macOS Darwin PTY ioctl constants (from <sys/ttycom.h>)
-const (
-	darwinTIOCPTYGRANT = 0x20007454
-	darwinTIOCPTYUNLK  = 0x20007452
-	darwinTIOCPTYGNAME = 0x40807453
-	darwinTIOCSWINSZ   = 0x80087467
-)
-
-type ptyWinsize struct {
-	Rows   uint16
-	Cols   uint16
-	Xpixel uint16
-	Ypixel uint16
-}
-
-func openNativePTY(cols, rows uint16) (*os.File, *os.File, error) {
-	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	fd := master.Fd()
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, darwinTIOCPTYGRANT, 0); errno != 0 {
-		_ = master.Close()
-		return nil, nil, fmt.Errorf("TIOCPTYGRANT: %w", errno)
-	}
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, darwinTIOCPTYUNLK, 0); errno != 0 {
-		_ = master.Close()
-		return nil, nil, fmt.Errorf("TIOCPTYUNLK: %w", errno)
-	}
-	var nameBuf [128]byte
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, darwinTIOCPTYGNAME, uintptr(unsafe.Pointer(&nameBuf[0]))); errno != 0 {
-		_ = master.Close()
-		return nil, nil, fmt.Errorf("TIOCPTYGNAME: %w", errno)
-	}
-	slaveName := string(bytes.TrimRight(nameBuf[:], "\x00"))
-	slave, err := os.OpenFile(slaveName, os.O_RDWR, 0)
-	if err != nil {
-		_ = master.Close()
-		return nil, nil, err
-	}
-	ws := ptyWinsize{Rows: rows, Cols: cols}
-	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, fd, darwinTIOCSWINSZ, uintptr(unsafe.Pointer(&ws)))
-	return master, slave, nil
-}
-
 func (b *MigratedBackend) TerminalCreate(_ context.Context, args TerminalCreateArgs) error {
 	cols, rows := args.Cols, args.Rows
 	if cols == 0 {
@@ -272,44 +220,24 @@ func (b *MigratedBackend) TerminalCreate(_ context.Context, args TerminalCreateA
 	if rows == 0 {
 		rows = 24
 	}
-	master, slave, err := openNativePTY(cols, rows)
+	cwd := ""
+	if args.Cwd != nil {
+		cwd = *args.Cwd
+	}
+	sess, err := spawnNativeTerminal(cols, rows, cwd)
 	if err != nil {
-		return fmt.Errorf("failed to open PTY: %w", err)
+		return err
 	}
-	shell := os.Getenv("SHELL")
-	if shell == "" {
-		shell = "/bin/zsh"
-	}
-	cmd := exec.Command(shell)
-	if args.Cwd != nil && *args.Cwd != "" {
-		cmd.Dir = *args.Cwd
-	} else if home, hErr := os.UserHomeDir(); hErr == nil {
-		cmd.Dir = home
-	}
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
-	cmd.Stdin = slave
-	cmd.Stdout = slave
-	cmd.Stderr = slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid:  true,
-		Setctty: true,
-	}
-	if err := cmd.Start(); err != nil {
-		_ = slave.Close()
-		_ = master.Close()
-		return fmt.Errorf("failed to spawn shell: %w", err)
-	}
-	_ = slave.Close()
 
 	b.termMu.Lock()
-	b.termSessions[args.ID] = &ptySession{master: master, cmd: cmd}
+	b.termSessions[args.ID] = sess
 	b.termMu.Unlock()
 
 	eventID := args.ID
 	go func() {
 		buf := make([]byte, 4096)
 		for {
-			n, rErr := master.Read(buf)
+			n, rErr := sess.Read(buf)
 			if n > 0 {
 				b.emit("terminal-output-"+eventID, string(buf[:n]))
 			}
@@ -317,7 +245,8 @@ func (b *MigratedBackend) TerminalCreate(_ context.Context, args TerminalCreateA
 				break
 			}
 		}
-		_ = cmd.Wait()
+		_ = sess.Wait()
+		_ = sess.Close()
 		b.termMu.Lock()
 		delete(b.termSessions, eventID)
 		b.termMu.Unlock()
@@ -333,7 +262,7 @@ func (b *MigratedBackend) TerminalWrite(_ context.Context, args TerminalWriteArg
 	if !ok {
 		return fmt.Errorf("terminal session not found")
 	}
-	_, err := sess.master.Write([]byte(args.Data))
+	_, err := sess.Write([]byte(args.Data))
 	return err
 }
 
@@ -344,12 +273,7 @@ func (b *MigratedBackend) TerminalResize(_ context.Context, args TerminalResizeA
 	if !ok {
 		return fmt.Errorf("terminal session not found")
 	}
-	ws := ptyWinsize{Rows: args.Rows, Cols: args.Cols}
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, sess.master.Fd(), darwinTIOCSWINSZ, uintptr(unsafe.Pointer(&ws)))
-	if errno != 0 {
-		return errno
-	}
-	return nil
+	return sess.Resize(args.Cols, args.Rows)
 }
 
 func (b *MigratedBackend) TerminalClose(_ context.Context, args TerminalCloseArgs) error {
@@ -358,10 +282,7 @@ func (b *MigratedBackend) TerminalClose(_ context.Context, args TerminalCloseArg
 	delete(b.termSessions, args.ID)
 	b.termMu.Unlock()
 	if ok && sess != nil {
-		if sess.cmd != nil && sess.cmd.Process != nil {
-			_ = sess.cmd.Process.Kill()
-		}
-		_ = sess.master.Close()
+		_ = sess.Close()
 	}
 	return nil
 }
@@ -429,6 +350,26 @@ func (b *MigratedBackend) ListPlugins(_ context.Context) ([]PluginInfo, error) {
 		})
 	}
 	return out, nil
+}
+
+func (b *MigratedBackend) enabledPluginsForHook(hook string) []PluginInfo {
+	all, err := b.ListPlugins(context.Background())
+	if err != nil {
+		return nil
+	}
+	var matched []PluginInfo
+	for _, p := range all {
+		if !p.Enabled {
+			continue
+		}
+		for _, h := range p.Manifest.Hooks {
+			if strings.EqualFold(h, hook) {
+				matched = append(matched, p)
+				break
+			}
+		}
+	}
+	return matched
 }
 
 type PluginNameArgs struct {

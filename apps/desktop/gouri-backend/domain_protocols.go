@@ -25,7 +25,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -71,47 +70,53 @@ func (w *wsConnHandle) writeFrame(opcode byte, payload []byte) error {
 	return err
 }
 
-func readWSFrame(r *bufio.Reader) (byte, []byte, error) {
+func readWSFrame(r *bufio.Reader) (bool, byte, []byte, error) {
 	b0, err := r.ReadByte()
 	if err != nil {
-		return 0, nil, err
+		return false, 0, nil, err
 	}
 	b1, err := r.ReadByte()
 	if err != nil {
-		return 0, nil, err
+		return false, 0, nil, err
 	}
+	fin := (b0 & 0x80) != 0
 	opcode := b0 & 0x0f
 	masked := (b1 & 0x80) != 0
 	length := uint64(b1 & 0x7f)
 	if length == 126 {
 		var b2 [2]byte
 		if _, err := io.ReadFull(r, b2[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		length = uint64(binary.BigEndian.Uint16(b2[:]))
 	} else if length == 127 {
 		var b8 [8]byte
 		if _, err := io.ReadFull(r, b8[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 		length = binary.BigEndian.Uint64(b8[:])
 	}
 	var mask [4]byte
 	if masked {
 		if _, err := io.ReadFull(r, mask[:]); err != nil {
-			return 0, nil, err
+			return false, 0, nil, err
 		}
 	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(r, payload); err != nil {
-		return 0, nil, err
+		return false, 0, nil, err
 	}
 	if masked {
 		for i := range payload {
 			payload[i] ^= mask[i%4]
 		}
 	}
-	return opcode, payload, nil
+	return fin, opcode, payload, nil
+}
+
+func computeWSAccept(wsKey string) string {
+	sum := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
 type WsConnectArgs struct {
@@ -191,14 +196,28 @@ func (b *MigratedBackend) WsConnect(_ context.Context, args WsConnectArgs) error
 			b.emit("ws:status", WsStatus{ConnectionID: args.ConnectionID, State: "disconnected", Error: &e})
 			return
 		}
-		// Consume headers
-		expectedAccept := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-		_ = expectedAccept
+		// Consume and verify Sec-WebSocket-Accept header
+		expectedAccept := computeWSAccept(wsKey)
+		var gotAccept string
 		for {
 			line, lErr := br.ReadString('\n')
-			if lErr != nil || strings.TrimSpace(line) == "" {
+			trimmed := strings.TrimSpace(line)
+			if lErr != nil || trimmed == "" {
 				break
 			}
+			if idx := strings.IndexByte(trimmed, ':'); idx > 0 {
+				hName := strings.TrimSpace(trimmed[:idx])
+				hVal := strings.TrimSpace(trimmed[idx+1:])
+				if strings.EqualFold(hName, "Sec-WebSocket-Accept") {
+					gotAccept = hVal
+				}
+			}
+		}
+		if gotAccept != expectedAccept {
+			_ = conn.Close()
+			e := fmt.Sprintf("WebSocket handshake failed: invalid Sec-WebSocket-Accept (got %q, expected %q)", gotAccept, expectedAccept)
+			b.emit("ws:status", WsStatus{ConnectionID: args.ConnectionID, State: "disconnected", Error: &e})
+			return
 		}
 
 		handle := &wsConnHandle{conn: conn}
@@ -207,35 +226,67 @@ func (b *MigratedBackend) WsConnect(_ context.Context, args WsConnectArgs) error
 		b.wsMu.Unlock()
 		b.emit("ws:status", WsStatus{ConnectionID: args.ConnectionID, State: "connected"})
 
+		var fragOpcode byte
+		var fragBuf bytes.Buffer
+		inFragment := false
+		emitWSMessage := func(msgOpcode byte, data []byte) {
+			switch msgOpcode {
+			case 0x1:
+				b.emit("ws:message", WsMessage{
+					ConnectionID: args.ConnectionID,
+					Direction:    "received",
+					Content:      string(data),
+					MessageType:  "text",
+					Timestamp:    utcNowRFC3339(),
+					SizeBytes:    uint64(len(data)),
+				})
+			case 0x2:
+				b.emit("ws:message", WsMessage{
+					ConnectionID: args.ConnectionID,
+					Direction:    "received",
+					Content:      base64.StdEncoding.EncodeToString(data),
+					MessageType:  "binary",
+					Timestamp:    utcNowRFC3339(),
+					SizeBytes:    uint64(len(data)),
+				})
+			}
+		}
+
 		for {
-			op, payload, rErr := readWSFrame(br)
+			fin, op, payload, rErr := readWSFrame(br)
 			if rErr != nil {
 				break
 			}
 			switch op {
-			case 0x1: // text
-				b.emit("ws:message", WsMessage{
-					ConnectionID: args.ConnectionID,
-					Direction:    "received",
-					Content:      string(payload),
-					MessageType:  "text",
-					Timestamp:    utcNowRFC3339(),
-					SizeBytes:    uint64(len(payload)),
-				})
-			case 0x2: // binary
-				b.emit("ws:message", WsMessage{
-					ConnectionID: args.ConnectionID,
-					Direction:    "received",
-					Content:      base64.StdEncoding.EncodeToString(payload),
-					MessageType:  "binary",
-					Timestamp:    utcNowRFC3339(),
-					SizeBytes:    uint64(len(payload)),
-				})
-			case 0x9: // ping -> pong
+			case 0x9: // ping -> pong (control frames may interleave fragmented messages)
 				_ = handle.writeFrame(0xA, payload)
+			case 0xA: // pong
 			case 0x8: // close
 				_ = handle.writeFrame(0x8, nil)
 				goto done
+			case 0x1, 0x2: // data frame start
+				if fin && !inFragment {
+					emitWSMessage(op, payload)
+				} else {
+					fragOpcode = op
+					fragBuf.Reset()
+					fragBuf.Write(payload)
+					inFragment = true
+					if fin {
+						emitWSMessage(fragOpcode, fragBuf.Bytes())
+						fragBuf.Reset()
+						inFragment = false
+					}
+				}
+			case 0x0: // continuation frame
+				if inFragment {
+					fragBuf.Write(payload)
+					if fin {
+						emitWSMessage(fragOpcode, fragBuf.Bytes())
+						fragBuf.Reset()
+						inFragment = false
+					}
+				}
 			}
 		}
 	done:
@@ -504,15 +555,7 @@ func (b *MigratedBackend) OauthStartFlow(ctx context.Context, args OauthStartFlo
 		codeCh := make(chan string, 1)
 		errCh := make(chan error, 1)
 		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if e := r.URL.Query().Get("error"); e != "" {
-				w.WriteHeader(400)
-				_, _ = w.Write([]byte("OAuth failed: " + e))
-				errCh <- fmt.Errorf("oauth error: %s", e)
-				return
-			}
-			code := r.URL.Query().Get("code")
-			_, _ = w.Write([]byte("<html><body><h3>Authorization complete. You may close this window.</h3></body></html>"))
-			codeCh <- code
+			handleOAuthCallback(state, w, r, codeCh, errCh)
 		})}
 		go func() { _ = srv.Serve(ln) }()
 		defer func() {
@@ -581,6 +624,31 @@ func (b *MigratedBackend) OauthStartFlow(ctx context.Context, args OauthStartFlo
 	b.oauthTokens[key] = &oauthTokenRecord{AccessToken: tokResp.AccessToken, TokenType: tt, ExpiresAt: exp}
 	b.oauthMu.Unlock()
 	return tokResp.AccessToken, nil
+}
+
+func handleOAuthCallback(expectedState string, w http.ResponseWriter, r *http.Request, codeCh chan<- string, errCh chan<- error) {
+	if e := r.URL.Query().Get("error"); e != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("OAuth failed: " + e))
+		errCh <- fmt.Errorf("oauth error: %s", e)
+		return
+	}
+	gotState := r.URL.Query().Get("state")
+	if expectedState == "" || gotState != expectedState {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("OAuth failed: state mismatch (CSRF validation failed)"))
+		errCh <- fmt.Errorf("oauth state mismatch: CSRF check failed")
+		return
+	}
+	code := r.URL.Query().Get("code")
+	if code == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("OAuth failed: missing authorization code"))
+		errCh <- fmt.Errorf("oauth callback missing code")
+		return
+	}
+	_, _ = w.Write([]byte("<html><body><h3>Authorization complete. You may close this window.</h3></body></html>"))
+	codeCh <- code
 }
 
 func openBrowserURL(u string) {
@@ -855,219 +923,7 @@ func (b *MigratedBackend) MqttDisconnect(_ context.Context, args MqttDisconnectA
 	return nil
 }
 
-// ── gRPC (.proto parser + dynamic HTTP/2 gRPC framed client) ──
-
-type parsedProtoSchema struct {
-	Package  string
-	Services []GrpcServiceInfo
-}
-
-type GrpcLoadProtoArgs struct {
-	ConnectionID string `json:"connectionId"`
-	ProtoPath    string `json:"protoPath"`
-}
-
-type GrpcCallUnaryArgs struct {
-	ConnectionID string              `json:"connectionId"`
-	Address      string              `json:"address"`
-	ServiceName  string              `json:"serviceName"`
-	MethodName   string              `json:"methodName"`
-	RequestJSON  string              `json:"requestJson"`
-	Metadata     []GrpcMetadataEntry `json:"metadata"`
-}
-
-type GrpcCallStreamArgs struct {
-	ConnectionID string              `json:"connectionId"`
-	Address      string              `json:"address"`
-	ServiceName  string              `json:"serviceName"`
-	MethodName   string              `json:"methodName"`
-	MessagesJSON []string            `json:"messagesJson"`
-	Metadata     []GrpcMetadataEntry `json:"metadata"`
-}
-
-type GrpcDisconnectArgs struct {
-	Address string `json:"address"`
-}
-
-var (
-	protoPkgRe = regexp.MustCompile(`(?m)^\s*package\s+([a-zA-Z0-9_.]+)\s*;`)
-	protoSvcRe = regexp.MustCompile(`(?s)service\s+([a-zA-Z0-9_]+)\s*\{([^}]*)\}`)
-	protoRpcRe = regexp.MustCompile(`rpc\s+([a-zA-Z0-9_]+)\s*\(\s*(stream\s+)?([a-zA-Z0-9_.]+)\s*\)\s*returns\s*\(\s*(stream\s+)?([a-zA-Z0-9_.]+)\s*\)`)
-)
-
-func (b *MigratedBackend) GrpcLoadProto(_ context.Context, args GrpcLoadProtoArgs) ([]GrpcServiceInfo, error) {
-	data, err := os.ReadFile(args.ProtoPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read proto file: %w", err)
-	}
-	src := string(data)
-	pkg := ""
-	if m := protoPkgRe.FindStringSubmatch(src); len(m) > 1 {
-		pkg = m[1]
-	}
-	services := make([]GrpcServiceInfo, 0)
-	for _, sm := range protoSvcRe.FindAllStringSubmatch(src, -1) {
-		svcName := sm[1]
-		fullSvc := svcName
-		if pkg != "" {
-			fullSvc = pkg + "." + svcName
-		}
-		methods := make([]GrpcMethodInfo, 0)
-		for _, rm := range protoRpcRe.FindAllStringSubmatch(sm[2], -1) {
-			inStream := strings.TrimSpace(rm[2]) != ""
-			outStream := strings.TrimSpace(rm[4]) != ""
-			callType := "unary"
-			switch {
-			case inStream && outStream:
-				callType = "bidiStreaming"
-			case inStream:
-				callType = "clientStreaming"
-			case outStream:
-				callType = "serverStreaming"
-			}
-			methods = append(methods, GrpcMethodInfo{
-				Name:       rm[1],
-				FullName:   "/" + fullSvc + "/" + rm[1],
-				InputType:  rm[3],
-				OutputType: rm[5],
-				CallType:   callType,
-			})
-		}
-		services = append(services, GrpcServiceInfo{
-			Name:     svcName,
-			FullName: fullSvc,
-			Methods:  methods,
-		})
-	}
-	b.grpcMu.Lock()
-	b.grpcProtos[args.ConnectionID] = &parsedProtoSchema{Package: pkg, Services: services}
-	b.grpcMu.Unlock()
-	return services, nil
-}
-
-func frameGRPC(payload []byte) []byte {
-	out := make([]byte, 5+len(payload))
-	out[0] = 0 // uncompressed
-	binary.BigEndian.PutUint32(out[1:5], uint32(len(payload)))
-	copy(out[5:], payload)
-	return out
-}
-
-func doGRPCRequest(ctx context.Context, address, serviceName, methodName string, payloads [][]byte, metadata []GrpcMetadataEntry) (GrpcResponse, error) {
-	target := strings.TrimSpace(address)
-	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
-		target = "http://" + target
-	}
-	endpoint := fmt.Sprintf("%s/%s/%s", strings.TrimRight(target, "/"), strings.TrimPrefix(serviceName, "/"), methodName)
-
-	var body bytes.Buffer
-	for _, p := range payloads {
-		body.Write(frameGRPC(p))
-	}
-
-	tr := &http.Transport{
-		Protocols: new(http.Protocols),
-	}
-	tr.Protocols.SetHTTP2(true)
-	tr.Protocols.SetUnencryptedHTTP2(true)
-	client := &http.Client{Transport: tr, Timeout: 30 * time.Second}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
-	if err != nil {
-		return GrpcResponse{}, err
-	}
-	req.Header.Set("Content-Type", "application/grpc+json")
-	req.Header.Set("TE", "trailers")
-	for _, md := range metadata {
-		if md.Key != "" {
-			req.Header.Add(md.Key, md.Value)
-		}
-	}
-
-	t0 := time.Now()
-	resp, err := client.Do(req)
-	if err != nil {
-		return GrpcResponse{}, fmt.Errorf("gRPC call failed: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	elapsed := uint64(time.Since(t0).Milliseconds())
-
-	var decoded []byte
-	if len(raw) >= 5 {
-		msgLen := binary.BigEndian.Uint32(raw[1:5])
-		if int(5+msgLen) <= len(raw) {
-			decoded = raw[5 : 5+msgLen]
-		} else {
-			decoded = raw[5:]
-		}
-	} else {
-		decoded = raw
-	}
-	statusCode := int32(0)
-	statusMsg := "OK"
-	if sc := resp.Trailer.Get("Grpc-Status"); sc != "" {
-		if n, pErr := strconv.Atoi(sc); pErr == nil {
-			statusCode = int32(n)
-		}
-	} else if sc := resp.Header.Get("Grpc-Status"); sc != "" {
-		if n, pErr := strconv.Atoi(sc); pErr == nil {
-			statusCode = int32(n)
-		}
-	}
-	if sm := resp.Trailer.Get("Grpc-Message"); sm != "" {
-		statusMsg = sm
-	} else if sm := resp.Header.Get("Grpc-Message"); sm != "" {
-		statusMsg = sm
-	}
-	outMeta := make([]GrpcMetadataEntry, 0, len(resp.Header))
-	for k, vals := range resp.Header {
-		for _, v := range vals {
-			outMeta = append(outMeta, GrpcMetadataEntry{Key: k, Value: v})
-		}
-	}
-	return GrpcResponse{
-		StatusCode:    statusCode,
-		StatusMessage: statusMsg,
-		Body:          string(decoded),
-		TimeMs:        elapsed,
-		Metadata:      outMeta,
-	}, nil
-}
-
-func (b *MigratedBackend) GrpcCallUnary(ctx context.Context, args GrpcCallUnaryArgs) (GrpcResponse, error) {
-	return doGRPCRequest(ctx, args.Address, args.ServiceName, args.MethodName, [][]byte{[]byte(args.RequestJSON)}, args.Metadata)
-}
-
-func (b *MigratedBackend) GrpcCallServerStream(ctx context.Context, args GrpcCallUnaryArgs) error {
-	eventName := "grpc:stream:" + args.ConnectionID
-	go func() {
-		resp, err := doGRPCRequest(ctx, args.Address, args.ServiceName, args.MethodName, [][]byte{[]byte(args.RequestJSON)}, args.Metadata)
-		if err != nil {
-			b.emit(eventName, map[string]any{"type": "error", "error": err.Error()})
-			return
-		}
-		b.emit(eventName, map[string]any{"type": "message", "data": resp.Body})
-		b.emit(eventName, map[string]any{"type": "end", "statusCode": resp.StatusCode, "timeMs": resp.TimeMs})
-	}()
-	return nil
-}
-
-func (b *MigratedBackend) GrpcCallClientStream(ctx context.Context, args GrpcCallStreamArgs) (GrpcResponse, error) {
-	payloads := make([][]byte, len(args.MessagesJSON))
-	for i, m := range args.MessagesJSON {
-		payloads[i] = []byte(m)
-	}
-	return doGRPCRequest(ctx, args.Address, args.ServiceName, args.MethodName, payloads, args.Metadata)
-}
-
-func (b *MigratedBackend) GrpcCallBidiStream(ctx context.Context, args GrpcCallStreamArgs) (GrpcResponse, error) {
-	return b.GrpcCallClientStream(ctx, args)
-}
-
-func (b *MigratedBackend) GrpcDisconnect(_ context.Context, _ GrpcDisconnectArgs) error {
-	return nil
-}
+// gRPC client implementation lives in grpc_client.go.
 
 // ── HTTP Proxy Capture & X.509 CA Generation ──
 
@@ -1177,7 +1033,11 @@ func (b *MigratedBackend) ProxyStart(_ context.Context, args ProxyStartArgs) (Pr
 			}
 			t0 := time.Now()
 			reqBody, _ := io.ReadAll(r.Body)
-			outReq, _ := http.NewRequestWithContext(r.Context(), r.Method, r.URL.String(), bytes.NewReader(reqBody))
+			targetURL := r.URL.String()
+			if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") && r.Host != "" {
+				targetURL = "http://" + r.Host + r.URL.RequestURI()
+			}
+			outReq, _ := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(reqBody))
 			outReq.Header = r.Header.Clone()
 			resp, dErr := http.DefaultTransport.RoundTrip(outReq)
 			if dErr != nil {
@@ -1193,6 +1053,15 @@ func (b *MigratedBackend) ProxyStart(_ context.Context, args ProxyStartArgs) (Pr
 			}
 			w.WriteHeader(resp.StatusCode)
 			_, _ = w.Write(respBody)
+
+			// Skip capture recording when host matches configured passthrough domains
+			hostToCheck := r.Host
+			if hostToCheck == "" && r.URL != nil {
+				hostToCheck = r.URL.Host
+			}
+			if b.isProxyPassthrough(hostToCheck) {
+				return
+			}
 
 			reqHdrs := make(map[string]string, len(r.Header))
 			for k, v := range r.Header {
@@ -1288,4 +1157,30 @@ func (b *MigratedBackend) ProxySetPassthrough(_ context.Context, args ProxySetPa
 	b.proxyPass = append([]string(nil), args.Domains...)
 	b.proxyMu.Unlock()
 	return nil
+}
+
+func (b *MigratedBackend) isProxyPassthrough(host string) bool {
+	if host == "" {
+		return false
+	}
+	hostname := strings.ToLower(host)
+	if h, _, err := net.SplitHostPort(hostname); err == nil {
+		hostname = h
+	}
+	b.proxyMu.Lock()
+	domains := append([]string(nil), b.proxyPass...)
+	b.proxyMu.Unlock()
+	for _, raw := range domains {
+		d := strings.ToLower(strings.TrimSpace(raw))
+		if d == "" {
+			continue
+		}
+		if strings.HasPrefix(d, "*.") {
+			d = strings.TrimPrefix(d, "*.")
+		}
+		if hostname == d || strings.HasSuffix(hostname, "."+d) || strings.Contains(strings.ToLower(host), d) {
+			return true
+		}
+	}
+	return false
 }

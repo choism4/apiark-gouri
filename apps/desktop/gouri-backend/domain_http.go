@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"hash"
@@ -31,8 +32,10 @@ import (
 	"strings"
 	"time"
 
+	ntlmssp "github.com/Azure/go-ntlmssp"
 	"github.com/dop251/goja"
 	"gopkg.in/yaml.v3"
+	pkcs12 "software.sslmate.com/src/go-pkcs12"
 )
 
 const maxInlineResponseBytes = 1024 * 1024 // 1 MB truncation threshold matching Rust backend
@@ -155,16 +158,61 @@ func interpolateParams(p SendRequestParams, vars map[string]string) SendRequestP
 	return out
 }
 
+func (b *MigratedBackend) responseTempDir() string {
+	return filepath.Join(b.apiarkDir, "cache", "responses")
+}
+
 func (b *MigratedBackend) SendRequest(ctx context.Context, args SendRequestArgs) (ResponseData, error) {
-	return b.executeHTTPRequest(ctx, args.Params, args.Variables, args.CollectionPath, args.RequestName)
+	return b.executeHTTPRequest(ctx, args.Params, args.Variables, args.CollectionPath, args.RequestName, nil)
 }
 
 func (b *MigratedBackend) ReadFullResponse(_ context.Context, args ReadFullResponseArgs) (string, error) {
-	data, err := os.ReadFile(args.Path)
+	rawPath := strings.TrimSpace(args.Path)
+	if rawPath == "" {
+		return "", fmt.Errorf("ERR_PERMISSION_DENIED: response path is required")
+	}
+	baseDir := b.responseTempDir()
+	_ = os.MkdirAll(baseDir, 0o700)
+	baseReal, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		baseReal, _ = filepath.Abs(baseDir)
+	}
+	targetAbs, err := filepath.Abs(rawPath)
+	if err != nil {
+		return "", fmt.Errorf("ERR_PERMISSION_DENIED: invalid response path: %w", err)
+	}
+	targetReal, err := filepath.EvalSymlinks(targetAbs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// Still check lexical containment before reporting not found
+			rel, rErr := filepath.Rel(baseReal, targetAbs)
+			if rErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return "", fmt.Errorf("ERR_PERMISSION_DENIED: path %q is outside ApiArk response cache directory", args.Path)
+			}
+			return "", fmt.Errorf("failed to read response file: %w", err)
+		}
+		return "", fmt.Errorf("ERR_PERMISSION_DENIED: invalid response path: %w", err)
+	}
+	rel, err := filepath.Rel(baseReal, targetReal)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("ERR_PERMISSION_DENIED: path %q is outside ApiArk response cache directory", args.Path)
+	}
+	data, err := os.ReadFile(targetReal)
 	if err != nil {
 		return "", fmt.Errorf("failed to read response file: %w", err)
 	}
 	return string(data), nil
+}
+
+func (b *MigratedBackend) loadDefaultsForCollection(collectionPath *string) CollectionDefaults {
+	if collectionPath == nil || strings.TrimSpace(*collectionPath) == "" {
+		return CollectionDefaults{SendCookies: true, StoreCookies: true}
+	}
+	cfg, err := loadCollectionConfigFile(*collectionPath)
+	if err != nil {
+		return CollectionDefaults{SendCookies: true, StoreCookies: true}
+	}
+	return cfg.Defaults
 }
 
 func (b *MigratedBackend) executeHTTPRequest(
@@ -173,8 +221,28 @@ func (b *MigratedBackend) executeHTTPRequest(
 	variables map[string]string,
 	collectionPath *string,
 	requestName *string,
+	pluginConsole *[]ConsoleEntry,
 ) (ResponseData, error) {
 	params := interpolateParams(rawParams, variables)
+	colDefaults := b.loadDefaultsForCollection(collectionPath)
+
+	// Inherit collection-level auth if request has no auth configured
+	if params.Auth == nil || strVal(params.Auth["type"]) == "" || strVal(params.Auth["type"]) == "none" {
+		if colDefaults.Auth != nil && strVal(colDefaults.Auth["type"]) != "" && strVal(colDefaults.Auth["type"]) != "none" {
+			authCopy := make(AuthConfig, len(colDefaults.Auth))
+			for k, v := range colDefaults.Auth {
+				if s, ok := v.(string); ok {
+					authCopy[k] = interpolateString(s, variables)
+				} else {
+					authCopy[k] = v
+				}
+			}
+			params.Auth = authCopy
+		}
+	}
+
+	// Execute enabled preRequest JS plugin hooks
+	b.runPluginHooks("preRequest", &params, nil, pluginConsole)
 
 	rawURL := strings.TrimSpace(params.URL)
 	if rawURL == "" {
@@ -319,10 +387,17 @@ func (b *MigratedBackend) executeHTTPRequest(
 	}
 	certPath := firstNonEmpty(params.ClientCertPath, settings.ClientCertPath)
 	keyPath := firstNonEmpty(params.ClientKeyPath, settings.ClientKeyPath)
-	if certPath != "" && keyPath != "" {
-		if cert, cErr := tls.LoadX509KeyPair(certPath, keyPath); cErr == nil {
-			tlsCfg.Certificates = []tls.Certificate{cert}
+	passphrase := firstNonEmpty(params.ClientCertPassphrase, settings.ClientCertPassphrase)
+	if certPath != "" {
+		cert, cErr := loadClientCertificate(certPath, keyPath, passphrase)
+		if cErr != nil {
+			return ResponseData{}, HttpError{
+				ErrorType:  "tls_error",
+				Message:    cErr.Error(),
+				Suggestion: strPtr("Verify client certificate path, key path, and passphrase"),
+			}
 		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
 	}
 
 	tr := &http.Transport{
@@ -396,9 +471,9 @@ func (b *MigratedBackend) executeHTTPRequest(
 			req.Header.Set("Content-Type", autoContentType)
 		}
 
-		// Attach cookies from collection jar + per-request overrides
+		// Attach cookies from collection jar (when sendCookies enabled) + per-request overrides
 		cookiePairs := make([]string, 0)
-		if collectionPath != nil && *collectionPath != "" {
+		if colDefaults.SendCookies && collectionPath != nil && *collectionPath != "" {
 			for _, c := range b.matchingCookies(*collectionPath, parsedURL) {
 				cookiePairs = append(cookiePairs, c.Name+"="+c.Value)
 			}
@@ -438,6 +513,36 @@ func (b *MigratedBackend) executeHTTPRequest(
 					retryReq.Header.Set("Authorization", digestHdr)
 					if retryResp, dErr := client.Do(retryReq); dErr == nil {
 						resp = retryResp
+					}
+				}
+			}
+		}
+	}
+
+	// NTLM Type 2 challenge -> Type 3 authenticate retry if 401
+	if resp.StatusCode == http.StatusUnauthorized && params.Auth != nil && strVal(params.Auth["type"]) == "ntlm" {
+		if challengeB64, ok := extractNTLMChallenge(resp.Header.Values("WWW-Authenticate")); ok {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if challengeBytes, dErr := base64.StdEncoding.DecodeString(challengeB64); dErr == nil {
+				u := strVal(params.Auth["username"])
+				p := strVal(params.Auth["password"])
+				dom := strVal(params.Auth["domain"])
+				ws := strVal(params.Auth["workstation"])
+				ntlmUser := u
+				if dom != "" && !strings.Contains(u, `\`) && !strings.Contains(u, "@") {
+					ntlmUser = dom + `\` + u
+				}
+				var authOpts *ntlmssp.AuthenticateMessageOptions
+				if ws != "" {
+					authOpts = &ntlmssp.AuthenticateMessageOptions{WorkstationName: ws}
+				}
+				if type3Bytes, aErr := ntlmssp.NewAuthenticateMessage(challengeBytes, ntlmUser, p, authOpts); aErr == nil {
+					if retryReq, rErr := buildReq(); rErr == nil {
+						retryReq.Header.Set("Authorization", "NTLM "+base64.StdEncoding.EncodeToString(type3Bytes))
+						if retryResp, doErr := client.Do(retryReq); doErr == nil {
+							resp = retryResp
+						}
 					}
 				}
 			}
@@ -492,7 +597,7 @@ func (b *MigratedBackend) executeHTTPRequest(
 		}
 		respCookies = append(respCookies, cd)
 
-		if collectionPath != nil && *collectionPath != "" {
+		if colDefaults.StoreCookies && collectionPath != nil && *collectionPath != "" {
 			domain := c.Domain
 			if domain == "" {
 				domain = parsedURL.Hostname()
@@ -509,7 +614,7 @@ func (b *MigratedBackend) executeHTTPRequest(
 				Expires:  cd.Expires,
 				HTTPOnly: c.HttpOnly,
 				Secure:   c.Secure,
-			})
+			}, colDefaults.PersistCookies)
 		}
 	}
 
@@ -527,9 +632,12 @@ func (b *MigratedBackend) executeHTTPRequest(
 		t := true
 		truncated = &t
 		fullSizePtr = &fullSize
-		tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("apiark-resp-%s.txt", newUUID()))
-		if wErr := os.WriteFile(tmpFile, respBytes, 0o600); wErr == nil {
-			tempPathPtr = &tmpFile
+		respDir := b.responseTempDir()
+		if mkErr := os.MkdirAll(respDir, 0o700); mkErr == nil {
+			tmpFile := filepath.Join(respDir, fmt.Sprintf("apiark-resp-%s.txt", newUUID()))
+			if wErr := os.WriteFile(tmpFile, respBytes, 0o600); wErr == nil {
+				tempPathPtr = &tmpFile
+			}
 		}
 		bodyStr = string(respBytes[:maxInlineResponseBytes])
 	}
@@ -547,8 +655,11 @@ func (b *MigratedBackend) executeHTTPRequest(
 		TempPath:   tempPathPtr,
 	}
 
-	// Persist to history
-	reqJSONBytes, _ := json.Marshal(params)
+	// Execute enabled postResponse JS plugin hooks
+	b.runPluginHooks("postResponse", &params, &res, pluginConsole)
+
+	// Persist redacted request to SQLite history (never store plaintext secrets)
+	reqJSONBytes, _ := json.Marshal(rawParams)
 	st := resp.StatusCode
 	tm := int64(elapsedMs)
 	sz := int64(fullSize)
@@ -562,7 +673,7 @@ func (b *MigratedBackend) executeHTTPRequest(
 		Timestamp:      utcNowRFC3339(),
 		CollectionPath: collectionPath,
 		RequestName:    requestName,
-		RequestJSON:    string(reqJSONBytes),
+		RequestJSON:    redactSecrets(string(reqJSONBytes)),
 	})
 
 	return res, nil
@@ -615,11 +726,166 @@ func (b *MigratedBackend) applyAuth(req *http.Request, auth AuthConfig, bodyByte
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 	case "ntlm":
-		u, p, dom := strVal(auth["username"]), strVal(auth["password"]), strVal(auth["domain"])
-		if dom != "" {
-			u = dom + `\` + u
+		dom := strVal(auth["domain"])
+		ws := strVal(auth["workstation"])
+		if negMsg, err := ntlmssp.NewNegotiateMessage(dom, ws); err == nil {
+			req.Header.Set("Authorization", "NTLM "+base64.StdEncoding.EncodeToString(negMsg))
 		}
-		req.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(u+":"+p)))
+	}
+}
+
+func extractNTLMChallenge(headers []string) (string, bool) {
+	for _, h := range headers {
+		for _, part := range strings.Split(h, ",") {
+			trimmed := strings.TrimSpace(part)
+			if len(trimmed) > 5 && strings.EqualFold(trimmed[:5], "NTLM ") {
+				b64 := strings.TrimSpace(trimmed[5:])
+				if b64 != "" {
+					return b64, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func loadClientCertificate(certPath, keyPath, passphrase string) (tls.Certificate, error) {
+	certData, err := os.ReadFile(certPath)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to read client cert %q: %w", certPath, err)
+	}
+	lowerPath := strings.ToLower(certPath)
+	if strings.HasSuffix(lowerPath, ".p12") || strings.HasSuffix(lowerPath, ".pfx") {
+		privKey, leafCert, caCerts, pErr := pkcs12.DecodeChain(certData, passphrase)
+		if pErr != nil {
+			return tls.Certificate{}, fmt.Errorf("failed to decode PKCS#12 client cert %q: %w", certPath, pErr)
+		}
+		chain := [][]byte{leafCert.Raw}
+		for _, ca := range caCerts {
+			chain = append(chain, ca.Raw)
+		}
+		return tls.Certificate{
+			Certificate: chain,
+			PrivateKey:  privKey,
+			Leaf:        leafCert,
+		}, nil
+	}
+
+	keyData := certData
+	if keyPath != "" {
+		keyData, err = os.ReadFile(keyPath)
+		if err != nil {
+			return tls.Certificate{}, fmt.Errorf("failed to read client key %q: %w", keyPath, err)
+		}
+	}
+	if passphrase != "" {
+		keyData = decryptPEMKeyBlocks(keyData, passphrase)
+	}
+	cert, err := tls.X509KeyPair(certData, keyData)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("failed to parse client certificate/key: %w", err)
+	}
+	return cert, nil
+}
+
+func decryptPEMKeyBlocks(pemBytes []byte, passphrase string) []byte {
+	var out bytes.Buffer
+	rest := pemBytes
+	for len(rest) > 0 {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		if x509.IsEncryptedPEMBlock(blk) { //nolint:staticcheck // Needed to support passphrase-protected RFC 1423 PEM client keys
+			if dec, err := x509.DecryptPEMBlock(blk, []byte(passphrase)); err == nil { //nolint:staticcheck
+				blk = &pem.Block{
+					Type:  blk.Type,
+					Bytes: dec,
+				}
+			}
+		}
+		_ = pem.Encode(&out, blk)
+	}
+	if out.Len() == 0 {
+		return pemBytes
+	}
+	return out.Bytes()
+}
+
+var historySensitiveKeys = []string{
+	"token",
+	"password",
+	"secret",
+	"accesstoken",
+	"refreshtoken",
+	"secretkey",
+	"accesskey",
+	"sessiontoken",
+	"apikey",
+	"clientsecret",
+	"authorizationurl",
+	"tokenurl",
+	"passphrase",
+}
+
+// redactSecrets replaces sensitive auth tokens, passwords, and secret headers with [REDACTED].
+func redactSecrets(rawJSON string) string {
+	var val any
+	dec := json.NewDecoder(strings.NewReader(rawJSON))
+	dec.UseNumber()
+	if err := dec.Decode(&val); err != nil {
+		return rawJSON
+	}
+	redactValue(val)
+	out, err := json.Marshal(val)
+	if err != nil {
+		return rawJSON
+	}
+	return string(out)
+}
+
+func isSensitiveKey(k string) bool {
+	lower := strings.ToLower(k)
+	norm := strings.NewReplacer("-", "", "_", "").Replace(lower)
+	for _, s := range historySensitiveKeys {
+		if strings.Contains(lower, s) || strings.Contains(norm, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSensitiveHeaderName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "authorization" || lower == "proxy-authorization" || lower == "cookie" || lower == "set-cookie" {
+		return true
+	}
+	return isSensitiveKey(lower)
+}
+
+func redactValue(v any) {
+	switch typed := v.(type) {
+	case map[string]any:
+		// If this object looks like a KeyValuePair header/param with a sensitive key name, redact its value
+		if kStr, ok := typed["key"].(string); ok && isSensitiveHeaderName(kStr) {
+			if _, hasVal := typed["value"].(string); hasVal {
+				typed["value"] = "[REDACTED]"
+			}
+		}
+		for k, child := range typed {
+			if isSensitiveKey(k) {
+				if _, isStr := child.(string); isStr {
+					typed[k] = "[REDACTED]"
+					continue
+				}
+			}
+			redactValue(child)
+		}
+	case []any:
+		for _, item := range typed {
+			redactValue(item)
+		}
 	}
 }
 
@@ -793,6 +1059,174 @@ func firstNonEmpty(ptrs ...*string) string {
 	return ""
 }
 
+// ── JS Plugin Hook Execution (Goja) ──
+
+func (b *MigratedBackend) runPluginHooks(
+	hookName string,
+	params *SendRequestParams,
+	resp *ResponseData,
+	consoleOut *[]ConsoleEntry,
+) {
+	plugins := b.enabledPluginsForHook(hookName)
+	if len(plugins) == 0 {
+		return
+	}
+
+	hdrMap := make(map[string]string, len(params.Headers))
+	for _, h := range params.Headers {
+		if h.Enabled && h.Key != "" {
+			hdrMap[h.Key] = h.Value
+		}
+	}
+	var bodyVal any
+	if params.Body != nil {
+		bodyVal = params.Body.Content
+	}
+	ctxObj := map[string]any{
+		"request": map[string]any{
+			"method":  params.Method,
+			"url":     params.URL,
+			"headers": hdrMap,
+			"body":    bodyVal,
+		},
+		"response": nil,
+	}
+	if resp != nil {
+		ctxObj["response"] = map[string]any{
+			"status":     resp.Status,
+			"statusText": resp.StatusText,
+			"body":       resp.Body,
+			"timeMs":     resp.TimeMs,
+		}
+	}
+	ctxBytes, _ := json.Marshal(ctxObj)
+
+	for _, p := range plugins {
+		entry := strings.TrimSpace(p.Manifest.Entry)
+		if entry == "" {
+			entry = "index.js"
+		}
+		entryPath := filepath.Join(p.Path, entry)
+		codeBytes, err := os.ReadFile(entryPath)
+		if err != nil {
+			if consoleOut != nil {
+				*consoleOut = append(*consoleOut, ConsoleEntry{
+					Level:   "error",
+					Message: fmt.Sprintf("[plugin:%s] %s hook failed: %v", p.Manifest.Name, hookName, err),
+				})
+			}
+			continue
+		}
+
+		resJSON, hookErr := executeJSPluginHook(string(codeBytes), hookName, string(ctxBytes))
+		if hookErr != nil {
+			if consoleOut != nil {
+				*consoleOut = append(*consoleOut, ConsoleEntry{
+					Level:   "error",
+					Message: fmt.Sprintf("[plugin:%s] %s hook failed: %v", p.Manifest.Name, hookName, hookErr),
+				})
+			}
+			continue
+		}
+
+		if hookName == "preRequest" && resJSON != "" {
+			var parsed struct {
+				Request *struct {
+					Method  *string           `json:"method"`
+					URL     *string           `json:"url"`
+					Headers map[string]string `json:"headers"`
+					Body    *string           `json:"body"`
+				} `json:"request"`
+			}
+			if json.Unmarshal([]byte(resJSON), &parsed) == nil && parsed.Request != nil {
+				if parsed.Request.URL != nil && *parsed.Request.URL != "" {
+					params.URL = *parsed.Request.URL
+				}
+				if parsed.Request.Method != nil && *parsed.Request.Method != "" {
+					params.Method = strings.ToUpper(*parsed.Request.Method)
+				}
+				if parsed.Request.Headers != nil {
+					keys := make([]string, 0, len(parsed.Request.Headers))
+					for k := range parsed.Request.Headers {
+						keys = append(keys, k)
+					}
+					sort.Strings(keys)
+					newHeaders := make([]KeyValuePair, 0, len(keys))
+					for _, k := range keys {
+						newHeaders = append(newHeaders, KeyValuePair{
+							ID:      newUUID(),
+							Key:     k,
+							Value:   parsed.Request.Headers[k],
+							Enabled: true,
+						})
+					}
+					params.Headers = newHeaders
+				}
+				if parsed.Request.Body != nil {
+					if params.Body == nil {
+						params.Body = &RequestBody{Type: "raw", Content: *parsed.Request.Body}
+					} else {
+						params.Body.Content = *parsed.Request.Body
+					}
+				}
+			}
+		}
+
+		if consoleOut != nil {
+			*consoleOut = append(*consoleOut, ConsoleEntry{
+				Level:   "info",
+				Message: fmt.Sprintf("[plugin:%s] %s hook executed", p.Manifest.Name, hookName),
+			})
+		}
+	}
+}
+
+func executeJSPluginHook(pluginCode, hookName, ctxJSON string) (string, error) {
+	vm := goja.New()
+	_ = vm.Set("module", map[string]any{"exports": map[string]any{}})
+	_, _ = vm.RunString("var exports = module.exports;")
+	if err := vm.Set("__pluginContextJSON", ctxJSON); err != nil {
+		return "", err
+	}
+	if err := vm.Set("__hookName", hookName); err != nil {
+		return "", err
+	}
+	if _, err := vm.RunString("var __pluginContext = JSON.parse(__pluginContextJSON); var __hookResult = null;"); err != nil {
+		return "", err
+	}
+	if _, err := vm.RunString(pluginCode); err != nil {
+		return "", fmt.Errorf("plugin execution error: %w", err)
+	}
+	callJS := `
+(function() {
+  var fn = null;
+  if (typeof module !== "undefined" && module.exports && typeof module.exports[__hookName] === "function") {
+    fn = module.exports[__hookName];
+  } else if (typeof exports !== "undefined" && typeof exports[__hookName] === "function") {
+    fn = exports[__hookName];
+  } else if (typeof globalThis !== "undefined" && typeof globalThis[__hookName] === "function") {
+    fn = globalThis[__hookName];
+  } else if (typeof this !== "undefined" && typeof this[__hookName] === "function") {
+    fn = this[__hookName];
+  }
+  if (fn) {
+    var res = fn(__pluginContext);
+    __hookResult = JSON.stringify(res || __pluginContext);
+  } else {
+    __hookResult = "{}";
+  }
+})();
+`
+	if _, err := vm.RunString(callJS); err != nil {
+		return "", fmt.Errorf("hook call error: %w", err)
+	}
+	val := vm.Get("__hookResult")
+	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		return "{}", nil
+	}
+	return val.String(), nil
+}
+
 // ── Scripting (goja ES6+) & Declarative Assertions ──
 
 func (b *MigratedBackend) SendRequestWithScripts(ctx context.Context, args SendRequestWithScriptsArgs) (ScriptedResponseData, error) {
@@ -800,6 +1234,14 @@ func (b *MigratedBackend) SendRequestWithScripts(ctx context.Context, args SendR
 	for k, v := range args.Variables {
 		vars[k] = v
 	}
+	globals := make(map[string]string)
+	b.globalsMu.Lock()
+	for k, v := range b.scriptGlobals {
+		globals[k] = v
+	}
+	b.globalsMu.Unlock()
+	scriptVars := make(map[string]string)
+
 	envMutations := make(map[string]*string)
 	consoleOut := make([]ConsoleEntry, 0)
 	testResults := make([]TestResult, 0)
@@ -807,33 +1249,38 @@ func (b *MigratedBackend) SendRequestWithScripts(ctx context.Context, args SendR
 
 	params := args.Params
 
-	// Pre-request script
+	// Pre-request script: aborts HTTP execution on error (matching upstream commands/http.rs)
 	if args.PreRequestScript != nil && strings.TrimSpace(*args.PreRequestScript) != "" {
-		if err := runArkScript(*args.PreRequestScript, &params, nil, vars, envMutations, &consoleOut, &testResults); err != nil {
-			consoleOut = append(consoleOut, ConsoleEntry{Level: "error", Message: "Pre-request script error: " + err.Error()})
+		if err := runArkScript("pre_request", *args.PreRequestScript, &params, nil, vars, globals, scriptVars, envMutations, &consoleOut, &testResults); err != nil {
+			return ScriptedResponseData{}, fmt.Errorf("Pre-request script error: %w", err)
 		}
 	}
 
-	// Execute HTTP request
-	resp, err := b.executeHTTPRequest(ctx, params, vars, args.CollectionPath, args.RequestName)
+	// Execute HTTP request (also runs preRequest/postResponse JS plugin hooks)
+	resp, err := b.executeHTTPRequest(ctx, params, vars, args.CollectionPath, args.RequestName, &consoleOut)
 	if err != nil {
 		return ScriptedResponseData{}, err
 	}
 
 	// Post-response script
 	if args.PostResponseScript != nil && strings.TrimSpace(*args.PostResponseScript) != "" {
-		if sErr := runArkScript(*args.PostResponseScript, &params, &resp, vars, envMutations, &consoleOut, &testResults); sErr != nil {
+		if sErr := runArkScript("post_response", *args.PostResponseScript, &params, &resp, vars, globals, scriptVars, envMutations, &consoleOut, &testResults); sErr != nil {
 			consoleOut = append(consoleOut, ConsoleEntry{Level: "error", Message: "Post-response script error: " + sErr.Error()})
 		}
 	}
 
 	// Test script
 	if args.TestScript != nil && strings.TrimSpace(*args.TestScript) != "" {
-		if sErr := runArkScript(*args.TestScript, &params, &resp, vars, envMutations, &consoleOut, &testResults); sErr != nil {
+		if sErr := runArkScript("post_response", *args.TestScript, &params, &resp, vars, globals, scriptVars, envMutations, &consoleOut, &testResults); sErr != nil {
 			errStr := sErr.Error()
 			testResults = append(testResults, TestResult{Name: "Test script execution", Passed: false, Error: &errStr})
 		}
 	}
+
+	// Persist globals updates
+	b.globalsMu.Lock()
+	b.scriptGlobals = globals
+	b.globalsMu.Unlock()
 
 	// Declarative YAML assertions
 	if args.AssertionsYaml != nil && strings.TrimSpace(*args.AssertionsYaml) != "" {
@@ -858,18 +1305,52 @@ func (b *MigratedBackend) SendRequestWithScripts(ctx context.Context, args SendR
 	}, nil
 }
 
+func makeGojaStore(data map[string]string, mutations map[string]*string) map[string]any {
+	return map[string]any{
+		"get": func(k string) any {
+			if v, ok := data[k]; ok {
+				return v
+			}
+			return nil
+		},
+		"set": func(k, v string) {
+			data[k] = v
+			if mutations != nil {
+				valCopy := v
+				mutations[k] = &valCopy
+			}
+		},
+		"unset": func(k string) {
+			delete(data, k)
+			if mutations != nil {
+				mutations[k] = nil
+			}
+		},
+		"toObject": func() map[string]string {
+			cp := make(map[string]string, len(data))
+			for k, v := range data {
+				cp[k] = v
+			}
+			return cp
+		},
+	}
+}
+
 func runArkScript(
+	phase string,
 	script string,
 	params *SendRequestParams,
 	resp *ResponseData,
 	vars map[string]string,
+	globals map[string]string,
+	scriptVars map[string]string,
 	envMutations map[string]*string,
 	consoleOut *[]ConsoleEntry,
 	testResults *[]TestResult,
 ) error {
 	vm := goja.New()
+	isPre := phase == "pre_request"
 
-	// Console object
 	logFn := func(level string) func(goja.FunctionCall) goja.Value {
 		return func(call goja.FunctionCall) goja.Value {
 			parts := make([]string, len(call.Arguments))
@@ -890,51 +1371,80 @@ func runArkScript(
 		"error": logFn("error"),
 	})
 
-	// Env object
-	envObj := map[string]any{
-		"get": func(k string) any {
-			if v, ok := vars[k]; ok {
-				return v
-			}
-			return nil
-		},
-		"set": func(k, v string) {
-			vars[k] = v
-			valCopy := v
-			envMutations[k] = &valCopy
-		},
-		"unset": func(k string) {
-			delete(vars, k)
-			envMutations[k] = nil
-		},
-	}
-
-	// Request object
 	reqHeaders := make(map[string]string)
 	for _, h := range params.Headers {
-		if h.Enabled {
+		if h.Enabled && h.Key != "" {
 			reqHeaders[h.Key] = h.Value
 		}
 	}
-	reqObj := map[string]any{
+	var reqBodyVal any
+	if params.Body != nil {
+		reqBodyVal = params.Body.Content
+	}
+
+	reqState := map[string]any{
 		"method":  params.Method,
 		"url":     params.URL,
 		"headers": reqHeaders,
-		"setHeader": func(k, v string) {
-			reqHeaders[k] = v
-			for i := range params.Headers {
-				if strings.EqualFold(params.Headers[i].Key, k) {
-					params.Headers[i].Value = v
-					params.Headers[i].Enabled = true
-					return
-				}
+		"body":    reqBodyVal,
+	}
+	reqStateBytes, _ := json.Marshal(reqState)
+	_ = vm.Set("__reqStateJSON", string(reqStateBytes))
+	_ = vm.Set("__phase", phase)
+
+	// Host mutator callbacks synced with Go params
+	_ = vm.Set("__hostSetUrl", func(u string) {
+		if !isPre {
+			panic(vm.NewGoError(fmt.Errorf("Cannot modify request in post-response phase")))
+		}
+		params.URL = u
+	})
+	_ = vm.Set("__hostSetMethod", func(m string) {
+		if !isPre {
+			panic(vm.NewGoError(fmt.Errorf("Cannot modify request in post-response phase")))
+		}
+		params.Method = strings.ToUpper(m)
+	})
+	_ = vm.Set("__hostSetHeader", func(k, v string) {
+		if !isPre {
+			panic(vm.NewGoError(fmt.Errorf("Cannot modify request in post-response phase")))
+		}
+		for i := range params.Headers {
+			if strings.EqualFold(params.Headers[i].Key, k) {
+				params.Headers[i].Value = v
+				params.Headers[i].Enabled = true
+				return
 			}
-			params.Headers = append(params.Headers, KeyValuePair{ID: newUUID(), Key: k, Value: v, Enabled: true})
-		},
-	}
-	if params.Body != nil {
-		reqObj["body"] = params.Body.Content
-	}
+		}
+		params.Headers = append(params.Headers, KeyValuePair{ID: newUUID(), Key: k, Value: v, Enabled: true})
+	})
+	_ = vm.Set("__hostRemoveHeader", func(k string) {
+		if !isPre {
+			panic(vm.NewGoError(fmt.Errorf("Cannot modify request in post-response phase")))
+		}
+		filtered := make([]KeyValuePair, 0, len(params.Headers))
+		for _, h := range params.Headers {
+			if !strings.EqualFold(h.Key, k) {
+				filtered = append(filtered, h)
+			}
+		}
+		params.Headers = filtered
+	})
+	_ = vm.Set("__hostSetBody", func(val goja.Value) {
+		if !isPre {
+			panic(vm.NewGoError(fmt.Errorf("Cannot modify request in post-response phase")))
+		}
+		if val == nil || goja.IsNull(val) || goja.IsUndefined(val) {
+			params.Body = nil
+			return
+		}
+		bodyStr := val.String()
+		if params.Body == nil {
+			params.Body = &RequestBody{Type: "raw", Content: bodyStr}
+		} else {
+			params.Body.Content = bodyStr
+		}
+	})
 
 	// Response object
 	var respObj map[string]any
@@ -952,6 +1462,9 @@ func runArkScript(
 			"time":       int64(resp.TimeMs),
 			"timeMs":     int64(resp.TimeMs),
 			"size":       int64(resp.SizeBytes),
+			"text": func() string {
+				return resp.Body
+			},
 			"json": func() any {
 				var v any
 				if err := json.Unmarshal([]byte(resp.Body), &v); err != nil {
@@ -963,9 +1476,10 @@ func runArkScript(
 	}
 
 	arkObj := map[string]any{
-		"env":      envObj,
-		"request":  reqObj,
-		"response": respObj,
+		"env":       makeGojaStore(vars, envMutations),
+		"globals":   makeGojaStore(globals, nil),
+		"variables": makeGojaStore(scriptVars, nil),
+		"response":  respObj,
 		"test": func(name string, fn goja.Callable) {
 			if fn == nil {
 				return
@@ -981,8 +1495,50 @@ func runArkScript(
 	}
 	_ = vm.Set("ark", arkObj)
 
-	// Install ark.expect assertion helper in JS for full Chai-like chaining parity
-	const expectBootstrap = `
+	const arkBootstrap = `
+(function() {
+  var reqState = JSON.parse(__reqStateJSON);
+  function guardPre() {
+    if (__phase !== "pre_request") {
+      throw new Error("Cannot modify request in post-response phase");
+    }
+  }
+  ark.request = {
+    get url() { return reqState.url; },
+    get method() { return reqState.method; },
+    get headers() { return Object.assign({}, reqState.headers); },
+    get body() { return reqState.body; },
+    setUrl: function(u) {
+      guardPre();
+      reqState.url = String(u);
+      __hostSetUrl(reqState.url);
+    },
+    setMethod: function(m) {
+      guardPre();
+      reqState.method = String(m).toUpperCase();
+      __hostSetMethod(reqState.method);
+    },
+    setHeader: function(k, v) {
+      guardPre();
+      reqState.headers[k] = String(v);
+      __hostSetHeader(String(k), String(v));
+    },
+    removeHeader: function(k) {
+      guardPre();
+      var lower = String(k).toLowerCase();
+      Object.keys(reqState.headers).forEach(function(hk) {
+        if (hk.toLowerCase() === lower) delete reqState.headers[hk];
+      });
+      __hostRemoveHeader(String(k));
+    },
+    setBody: function(b) {
+      guardPre();
+      reqState.body = (b === null || b === undefined) ? null : String(b);
+      __hostSetBody(reqState.body);
+    }
+  };
+})();
+
 ark.expect = function(actual) {
   function makeChain(negate) {
     function assert(cond, msg) {
@@ -1003,6 +1559,12 @@ ark.expect = function(actual) {
       greaterThan: function(n) { return chain.above(n); },
       below: function(n) { assert(actual < n, "Expected " + actual + (negate ? " not" : "") + " to be below " + n); return chain; },
       lessThan: function(n) { return chain.below(n); },
+      least: function(n) { assert(actual >= n, "Expected " + actual + (negate ? " not" : "") + " to be at least " + n); return chain; },
+      most: function(n) { assert(actual <= n, "Expected " + actual + (negate ? " not" : "") + " to be at most " + n); return chain; },
+      oneOf: function(list) {
+        assert(Array.isArray(list) && list.indexOf(actual) !== -1, "Expected " + JSON.stringify(actual) + (negate ? " not" : "") + " to be one of " + JSON.stringify(list));
+        return chain;
+      },
       a: function(t) {
         var actualType = Array.isArray(actual) ? "array" : (actual === null ? "null" : typeof actual);
         assert(actualType === String(t).toLowerCase(), "Expected type " + actualType + (negate ? " not" : "") + " to be " + t);
@@ -1028,23 +1590,34 @@ ark.expect = function(actual) {
         return chain;
       }
     };
+    chain.deep = { equal: chain.eql, eq: chain.eql };
     Object.defineProperty(chain, "true", { get: function() { assert(actual === true, "Expected " + actual + " to be true"); return chain; } });
     Object.defineProperty(chain, "false", { get: function() { assert(actual === false, "Expected " + actual + " to be false"); return chain; } });
     Object.defineProperty(chain, "null", { get: function() { assert(actual === null, "Expected " + actual + " to be null"); return chain; } });
     Object.defineProperty(chain, "undefined", { get: function() { assert(actual === undefined, "Expected " + actual + " to be undefined"); return chain; } });
     Object.defineProperty(chain, "ok", { get: function() { assert(Boolean(actual), "Expected " + actual + " to be truthy"); return chain; } });
+    Object.defineProperty(chain, "exist", { get: function() { assert(actual !== null && actual !== undefined, "Expected value" + (negate ? " not" : "") + " to exist"); return chain; } });
+    Object.defineProperty(chain, "empty", { get: function() {
+      var isEmpty = false;
+      if (typeof actual === "string" || Array.isArray(actual)) isEmpty = actual.length === 0;
+      else if (actual && typeof actual === "object") isEmpty = Object.keys(actual).length === 0;
+      else throw new Error("empty not supported for " + typeof actual);
+      assert(isEmpty, "Expected " + JSON.stringify(actual) + (negate ? " not" : "") + " to be empty");
+      return chain;
+    }});
     chain.to = chain;
     chain.be = chain;
     chain.have = chain;
     chain.is = chain;
     chain.that = chain;
+    chain.at = chain;
     Object.defineProperty(chain, "not", { get: function() { return makeChain(!negate); } });
     return chain;
   }
   return makeChain(false);
 };
 `
-	if _, err := vm.RunString(expectBootstrap); err != nil {
+	if _, err := vm.RunString(arkBootstrap); err != nil {
 		return err
 	}
 	_, err := vm.RunString(script)

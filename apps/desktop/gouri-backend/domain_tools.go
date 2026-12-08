@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -13,10 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/robfig/cron/v3"
 	"gopkg.in/yaml.v3"
 )
 
@@ -291,27 +292,67 @@ func (b *MigratedBackend) DetectImportFormat(_ context.Context, args DetectImpor
 
 func parseImportedCollection(filePath, format string) (*parsedImportCollection, error) {
 	col := &parsedImportCollection{
-		Name:     strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath)),
-		Requests: make([]importedReq, 0),
-		Warnings: make([]ImportWarning, 0),
+		Name:         strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath)),
+		Requests:     make([]importedReq, 0),
+		Environments: make([]EnvironmentData, 0),
+		Warnings:     make([]ImportWarning, 0),
 	}
 	if format == "bruno" {
+		if bData, bErr := os.ReadFile(filepath.Join(filePath, "bruno.json")); bErr == nil {
+			var bm map[string]any
+			if json.Unmarshal(bData, &bm) == nil && strVal(bm["name"]) != "" {
+				col.Name = strVal(bm["name"])
+			}
+		} else if cData, cErr := os.ReadFile(filepath.Join(filePath, "collection.bru")); cErr == nil {
+			blocks := parseBruBlocks(string(cData))
+			if meta := blocks["meta"]; meta != "" {
+				if n := extractBruField(meta, "name"); n != "" {
+					col.Name = n
+				}
+			}
+		}
+		seenFolders := make(map[string]bool)
 		_ = filepath.WalkDir(filePath, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".bru") {
+			if err != nil {
+				return nil
+			}
+			base := d.Name()
+			if d.IsDir() {
+				if base == "environments" || base == ".git" || base == "node_modules" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(base, ".bru") || base == "collection.bru" {
 				return nil
 			}
 			raw, rErr := os.ReadFile(p)
 			if rErr != nil {
 				return nil
 			}
-			rf := parseBruFile(string(raw), strings.TrimSuffix(d.Name(), ".bru"))
+			rf := parseBruFile(string(raw), strings.TrimSuffix(base, ".bru"))
 			rel, _ := filepath.Rel(filePath, filepath.Dir(p))
 			if rel == "." {
 				rel = ""
+			} else if !seenFolders[rel] {
+				seenFolders[rel] = true
+				col.Folders++
 			}
 			col.Requests = append(col.Requests, importedReq{Folder: rel, File: rf})
 			return nil
 		})
+		if envEntries, eErr := os.ReadDir(filepath.Join(filePath, "environments")); eErr == nil {
+			for _, ee := range envEntries {
+				if ee.IsDir() || !strings.HasSuffix(ee.Name(), ".bru") {
+					continue
+				}
+				if raw, rErr := os.ReadFile(filepath.Join(filePath, "environments", ee.Name())); rErr == nil {
+					if env := parseBruEnvironment(string(raw), strings.TrimSuffix(ee.Name(), ".bru")); env != nil {
+						col.Environments = append(col.Environments, *env)
+					}
+				}
+			}
+		}
 		return col, nil
 	}
 	data, err := os.ReadFile(filePath)
@@ -331,6 +372,23 @@ func parseImportedCollection(filePath, format string) (*parsedImportCollection, 
 				col.Name = n
 			}
 		}
+		if vars, ok := root["variable"].([]any); ok {
+			envVars := make(map[string]string)
+			for _, v := range vars {
+				if vm, ok := v.(map[string]any); ok {
+					if k := strVal(vm["key"]); k != "" {
+						envVars[k] = fmt.Sprint(vm["value"])
+					}
+				}
+			}
+			if len(envVars) > 0 {
+				col.Environments = append(col.Environments, EnvironmentData{
+					Name:      "Collection Variables",
+					Variables: envVars,
+					Secrets:   make([]string, 0),
+				})
+			}
+		}
 		var walkPostman func(items []any, folder string)
 		walkPostman = func(items []any, folder string) {
 			for _, it := range items {
@@ -339,13 +397,14 @@ func parseImportedCollection(filePath, format string) (*parsedImportCollection, 
 					continue
 				}
 				name := strVal(m["name"])
+				if name == "" {
+					name = "Untitled"
+				}
 				if sub, ok := m["item"].([]any); ok {
 					col.Folders++
-					subFolder := name
+					subFolder := sanitizeSlug(name)
 					if folder != "" {
-						subFolder = filepath.Join(folder, sanitizeSlug(name))
-					} else {
-						subFolder = sanitizeSlug(name)
+						subFolder = filepath.Join(folder, subFolder)
 					}
 					walkPostman(sub, subFolder)
 					continue
@@ -358,38 +417,83 @@ func parseImportedCollection(filePath, format string) (*parsedImportCollection, 
 				if method == "" {
 					method = "GET"
 				}
-				rawURL := ""
-				switch u := reqMap["url"].(type) {
-				case string:
-					rawURL = u
-				case map[string]any:
-					rawURL = strVal(u["raw"])
-				}
+				rawURL, reqParams := parsePostmanURL(reqMap["url"])
 				headers := make(map[string]string)
 				if hdrs, ok := reqMap["header"].([]any); ok {
 					for _, h := range hdrs {
 						if hm, ok := h.(map[string]any); ok {
+							if dis, _ := hm["disabled"].(bool); dis {
+								continue
+							}
 							if k := strVal(hm["key"]); k != "" {
 								headers[k] = strVal(hm["value"])
 							}
 						}
 					}
 				}
-				var body *RequestBodyFile
-				if bm, ok := reqMap["body"].(map[string]any); ok {
-					mode := strVal(bm["mode"])
-					if mode == "raw" {
-						body = &RequestBodyFile{Type: "json", Content: strVal(bm["raw"])}
+				body := parsePostmanBody(reqMap["body"])
+				auth := parsePostmanAuth(reqMap["auth"])
+				var preScript, testScript *string
+				if evs, ok := m["event"].([]any); ok {
+					for _, ev := range evs {
+						em, ok := ev.(map[string]any)
+						if !ok {
+							continue
+						}
+						listen := strVal(em["listen"])
+						sc, _ := em["script"].(map[string]any)
+						if sc == nil {
+							continue
+						}
+						var src string
+						switch ex := sc["exec"].(type) {
+						case []any:
+							lines := make([]string, 0, len(ex))
+							for _, l := range ex {
+								if s, ok := l.(string); ok {
+									lines = append(lines, s)
+								}
+							}
+							src = strings.Join(lines, "\n")
+						case string:
+							src = ex
+						}
+						if strings.TrimSpace(src) == "" {
+							continue
+						}
+						if strings.Contains(src, "pm.") {
+							col.Warnings = append(col.Warnings, ImportWarning{
+								ItemName: name,
+								Message:  "Script uses Postman pm.* API. Replace with ark.* equivalents.",
+							})
+						}
+						switch listen {
+						case "prerequest":
+							s := src
+							preScript = &s
+						case "test":
+							s := src
+							testScript = &s
+						}
 					}
+				}
+				var descPtr *string
+				if desc := strVal(reqMap["description"]); desc != "" {
+					descPtr = &desc
 				}
 				col.Requests = append(col.Requests, importedReq{
 					Folder: folder,
 					File: RequestFile{
-						Name:    name,
-						Method:  method,
-						URL:     rawURL,
-						Headers: headers,
-						Body:    body,
+						Name:             name,
+						Method:           method,
+						URL:              rawURL,
+						Description:      descPtr,
+						Headers:          headers,
+						Params:           reqParams,
+						Body:             body,
+						Auth:             auth,
+						PreRequestScript: preScript,
+						Tests:            testScript,
 					},
 				})
 			}
@@ -403,24 +507,40 @@ func parseImportedCollection(filePath, format string) (*parsedImportCollection, 
 				col.Name = t
 			}
 		}
-		baseURL := "https://api.example.com"
+		baseURL := "{{baseUrl}}"
 		if servers, ok := root["servers"].([]any); ok && len(servers) > 0 {
 			if sm, ok := servers[0].(map[string]any); ok && strVal(sm["url"]) != "" {
 				baseURL = strings.TrimRight(strVal(sm["url"]), "/")
+				col.Environments = append(col.Environments, EnvironmentData{
+					Name:      "Default",
+					Variables: map[string]string{"baseUrl": baseURL},
+					Secrets:   make([]string, 0),
+				})
 			}
 		}
+		secSchemes := extractOpenAPISecuritySchemes(root)
+		tagFolders := make(map[string]bool)
 		if paths, ok := root["paths"].(map[string]any); ok {
-			for pKey, pVal := range paths {
-				pm, ok := pVal.(map[string]any)
+			pathKeys := make([]string, 0, len(paths))
+			for pk := range paths {
+				pathKeys = append(pathKeys, pk)
+			}
+			sort.Strings(pathKeys)
+			for _, pKey := range pathKeys {
+				pm, ok := paths[pKey].(map[string]any)
 				if !ok {
 					continue
 				}
+				pathParams, _ := pm["parameters"].([]any)
 				for method, opVal := range pm {
 					lm := strings.ToUpper(method)
 					if lm != "GET" && lm != "POST" && lm != "PUT" && lm != "PATCH" && lm != "DELETE" && lm != "HEAD" && lm != "OPTIONS" {
 						continue
 					}
 					op, _ := opVal.(map[string]any)
+					if op == nil {
+						continue
+					}
 					name := strVal(op["summary"])
 					if name == "" {
 						name = strVal(op["operationId"])
@@ -433,13 +553,62 @@ func parseImportedCollection(filePath, format string) (*parsedImportCollection, 
 					if desc != "" {
 						descPtr = &desc
 					}
+
+					headers := make(map[string]string)
+					qParams := make(map[string]string)
+					var allParams []any
+					allParams = append(allParams, pathParams...)
+					if opParams, ok := op["parameters"].([]any); ok {
+						allParams = append(allParams, opParams...)
+					}
+					for _, rawP := range allParams {
+						pmap, _ := rawP.(map[string]any)
+						if ref := strVal(pmap["$ref"]); ref != "" {
+							if res := resolveOpenAPIRef(ref, root); res != nil {
+								pmap = res
+							}
+						}
+						pName := strVal(pmap["name"])
+						pIn := strVal(pmap["in"])
+						if pName == "" {
+							continue
+						}
+						exVal := extractOpenAPIParamValue(pmap)
+						switch pIn {
+						case "header":
+							headers[pName] = exVal
+						case "query":
+							qParams[pName] = exVal
+						}
+					}
+
+					var paramsMap map[string]string
+					if len(qParams) > 0 {
+						paramsMap = qParams
+					}
+					body := parseOpenAPIRequestBody(op["requestBody"], root)
+					auth := parseOpenAPIOpAuth(op["security"], root["security"], secSchemes)
+					folder := ""
+					if tags, ok := op["tags"].([]any); ok && len(tags) > 0 {
+						if tagStr := strVal(tags[0]); tagStr != "" {
+							folder = sanitizeSlug(tagStr)
+							if !tagFolders[folder] {
+								tagFolders[folder] = true
+								col.Folders++
+							}
+						}
+					}
 					col.Requests = append(col.Requests, importedReq{
+						Folder: folder,
 						File: RequestFile{
 							Name:        name,
 							Method:      lm,
-							URL:         baseURL + pKey,
+							URL:         strings.TrimRight(baseURL, "/") + pKey,
 							Description: descPtr,
-							Headers:     make(map[string]string),
+							Headers:     headers,
+							Params:      paramsMap,
+							Body:        body,
+							Auth:        auth,
 						},
 					})
 				}
@@ -542,17 +711,553 @@ func parseImportedCollection(filePath, format string) (*parsedImportCollection, 
 	return col, nil
 }
 
-func parseBruFile(content, fallbackName string) RequestFile {
-	rf := RequestFile{Name: fallbackName, Method: "GET", Headers: make(map[string]string)}
-	for _, line := range strings.Split(content, "\n") {
-		l := strings.TrimSpace(line)
-		if strings.HasPrefix(l, "name:") {
-			rf.Name = strings.TrimSpace(strings.TrimPrefix(l, "name:"))
-		} else if strings.HasPrefix(l, "url:") {
-			rf.URL = strings.TrimSpace(strings.TrimPrefix(l, "url:"))
-		} else if l == "post {" || l == "put {" || l == "patch {" || l == "delete {" {
-			rf.Method = strings.ToUpper(strings.TrimSuffix(l, " {"))
+func parsePostmanURL(urlVal any) (string, map[string]string) {
+	switch u := urlVal.(type) {
+	case string:
+		return u, nil
+	case map[string]any:
+		params := make(map[string]string)
+		if vars, ok := u["variable"].([]any); ok {
+			for _, v := range vars {
+				if vm, ok := v.(map[string]any); ok {
+					if k := strVal(vm["key"]); k != "" {
+						params[k] = strVal(vm["value"])
+					}
+				}
+			}
 		}
+		if queries, ok := u["query"].([]any); ok {
+			for _, q := range queries {
+				if qm, ok := q.(map[string]any); ok {
+					if dis, _ := qm["disabled"].(bool); dis {
+						continue
+					}
+					if k := strVal(qm["key"]); k != "" {
+						params[k] = strVal(qm["value"])
+					}
+				}
+			}
+		}
+		raw := strVal(u["raw"])
+		if raw == "" {
+			proto := strVal(u["protocol"])
+			if proto == "" {
+				proto = "https"
+			}
+			var hostParts []string
+			if hs, ok := u["host"].([]any); ok {
+				for _, h := range hs {
+					if s, ok := h.(string); ok {
+						hostParts = append(hostParts, s)
+					}
+				}
+			}
+			var pathParts []string
+			if ps, ok := u["path"].([]any); ok {
+				for _, p := range ps {
+					if s, ok := p.(string); ok {
+						pathParts = append(pathParts, s)
+					}
+				}
+			}
+			raw = fmt.Sprintf("%s://%s/%s", proto, strings.Join(hostParts, "."), strings.Join(pathParts, "/"))
+		}
+		if len(params) == 0 {
+			params = nil
+		}
+		return raw, params
+	}
+	return "", nil
+}
+
+func parsePostmanBody(bodyVal any) *RequestBodyFile {
+	bm, ok := bodyVal.(map[string]any)
+	if !ok {
+		return nil
+	}
+	mode := strVal(bm["mode"])
+	switch mode {
+	case "raw":
+		lang := "json"
+		if opts, ok := bm["options"].(map[string]any); ok {
+			if rawOpts, ok := opts["raw"].(map[string]any); ok {
+				if l := strVal(rawOpts["language"]); l != "" {
+					lang = l
+				}
+			}
+		}
+		bType := "raw"
+		switch lang {
+		case "json":
+			bType = "json"
+		case "xml":
+			bType = "xml"
+		}
+		return &RequestBodyFile{Type: bType, Content: strVal(bm["raw"])}
+	case "urlencoded":
+		var parts []string
+		if arr, ok := bm["urlencoded"].([]any); ok {
+			for _, p := range arr {
+				if pm, ok := p.(map[string]any); ok {
+					if k := strVal(pm["key"]); k != "" {
+						parts = append(parts, k+"="+strVal(pm["value"]))
+					}
+				}
+			}
+		}
+		return &RequestBodyFile{Type: "urlencoded", Content: strings.Join(parts, "&")}
+	case "formdata":
+		var items []map[string]string
+		if arr, ok := bm["formdata"].([]any); ok {
+			for _, p := range arr {
+				if pm, ok := p.(map[string]any); ok {
+					k := strVal(pm["key"])
+					if k == "" {
+						continue
+					}
+					v := strVal(pm["value"])
+					if strVal(pm["type"]) == "file" {
+						if src := strVal(pm["src"]); src != "" {
+							v = src
+						}
+					}
+					items = append(items, map[string]string{"key": k, "value": v})
+				}
+			}
+		}
+		b, _ := json.MarshalIndent(items, "", "  ")
+		return &RequestBodyFile{Type: "form-data", Content: string(b)}
+	case "graphql":
+		if gql, ok := bm["graphql"].(map[string]any); ok {
+			payload := map[string]any{
+				"query": strVal(gql["query"]),
+			}
+			if vars := strVal(gql["variables"]); vars != "" {
+				var parsed any
+				if json.Unmarshal([]byte(vars), &parsed) == nil {
+					payload["variables"] = parsed
+				} else {
+					payload["variables"] = vars
+				}
+			}
+			b, _ := json.MarshalIndent(payload, "", "  ")
+			return &RequestBodyFile{Type: "json", Content: string(b)}
+		}
+	case "file":
+		if fMap, ok := bm["file"].(map[string]any); ok {
+			return &RequestBodyFile{Type: "binary", Content: strVal(fMap["src"])}
+		}
+	}
+	return nil
+}
+
+func parsePostmanAuth(authVal any) AuthConfig {
+	am, ok := authVal.(map[string]any)
+	if !ok {
+		return nil
+	}
+	aType := strVal(am["type"])
+	getField := func(listKey, field string) string {
+		if arr, ok := am[listKey].([]any); ok {
+			for _, it := range arr {
+				if im, ok := it.(map[string]any); ok && strVal(im["key"]) == field {
+					return strVal(im["value"])
+				}
+			}
+		}
+		return ""
+	}
+	switch aType {
+	case "bearer":
+		return AuthConfig{"type": "bearer", "token": getField("bearer", "token")}
+	case "basic":
+		return AuthConfig{"type": "basic", "username": getField("basic", "username"), "password": getField("basic", "password")}
+	case "apikey":
+		addTo := "header"
+		if strings.EqualFold(getField("apikey", "in"), "query") {
+			addTo = "query"
+		}
+		return AuthConfig{"type": "api-key", "key": getField("apikey", "key"), "value": getField("apikey", "value"), "addTo": addTo}
+	case "noauth":
+		return AuthConfig{"type": "none"}
+	}
+	return nil
+}
+
+func resolveOpenAPIRef(ref string, root map[string]any) map[string]any {
+	if !strings.HasPrefix(ref, "#/") {
+		return nil
+	}
+	parts := strings.Split(strings.TrimPrefix(ref, "#/"), "/")
+	var cur any = root
+	for _, part := range parts {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur = m[part]
+	}
+	res, _ := cur.(map[string]any)
+	return res
+}
+
+func extractOpenAPIParamValue(pmap map[string]any) string {
+	if pmap == nil {
+		return ""
+	}
+	if v, ok := pmap["example"]; ok && v != nil {
+		return fmt.Sprint(v)
+	}
+	if sc, ok := pmap["schema"].(map[string]any); ok {
+		if v, ok := sc["example"]; ok && v != nil {
+			return fmt.Sprint(v)
+		}
+		if v, ok := sc["default"]; ok && v != nil {
+			return fmt.Sprint(v)
+		}
+	}
+	return ""
+}
+
+func parseOpenAPIRequestBody(rbVal any, root map[string]any) *RequestBodyFile {
+	rb, ok := rbVal.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if ref := strVal(rb["$ref"]); ref != "" {
+		if resolved := resolveOpenAPIRef(ref, root); resolved != nil {
+			rb = resolved
+		}
+	}
+	content, ok := rb["content"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	if mt, ok := content["application/json"].(map[string]any); ok {
+		ex := extractOpenAPIExample(mt, root)
+		if ex == "" {
+			if sc, ok := mt["schema"].(map[string]any); ok {
+				val := openAPISchemaExample(sc, root, 0)
+				if b, err := json.MarshalIndent(val, "", "  "); err == nil {
+					ex = string(b)
+				}
+			}
+		}
+		if ex != "" {
+			return &RequestBodyFile{Type: "json", Content: ex}
+		}
+	}
+	if mt, ok := content["application/xml"].(map[string]any); ok {
+		if ex := extractOpenAPIExample(mt, root); ex != "" {
+			return &RequestBodyFile{Type: "xml", Content: ex}
+		}
+	}
+	if mt, ok := content["application/x-www-form-urlencoded"].(map[string]any); ok {
+		if ex := extractOpenAPIExample(mt, root); ex != "" {
+			return &RequestBodyFile{Type: "urlencoded", Content: ex}
+		}
+	}
+	return nil
+}
+
+func extractOpenAPIExample(mt, root map[string]any) string {
+	if ex, ok := mt["example"]; ok && ex != nil {
+		if s, ok := ex.(string); ok {
+			return s
+		}
+		if b, err := json.MarshalIndent(ex, "", "  "); err == nil {
+			return string(b)
+		}
+	}
+	if exs, ok := mt["examples"].(map[string]any); ok {
+		for _, v := range exs {
+			if em, ok := v.(map[string]any); ok {
+				if ref := strVal(em["$ref"]); ref != "" {
+					if res := resolveOpenAPIRef(ref, root); res != nil {
+						em = res
+					}
+				}
+				if val, ok := em["value"]; ok && val != nil {
+					if s, ok := val.(string); ok {
+						return s
+					}
+					if b, err := json.MarshalIndent(val, "", "  "); err == nil {
+						return string(b)
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func openAPISchemaExample(schema, root map[string]any, depth int) any {
+	if depth > 5 || schema == nil {
+		return nil
+	}
+	if ref := strVal(schema["$ref"]); ref != "" {
+		if resolved := resolveOpenAPIRef(ref, root); resolved != nil {
+			return openAPISchemaExample(resolved, root, depth+1)
+		}
+		return nil
+	}
+	if ex, ok := schema["example"]; ok {
+		return ex
+	}
+	if def, ok := schema["default"]; ok {
+		return def
+	}
+	switch strVal(schema["type"]) {
+	case "object":
+		obj := make(map[string]any)
+		if props, ok := schema["properties"].(map[string]any); ok {
+			for k, ps := range props {
+				if psm, ok := ps.(map[string]any); ok {
+					obj[k] = openAPISchemaExample(psm, root, depth+1)
+				}
+			}
+		}
+		return obj
+	case "array":
+		if items, ok := schema["items"].(map[string]any); ok {
+			return []any{openAPISchemaExample(items, root, depth+1)}
+		}
+		return []any{}
+	case "string":
+		switch strVal(schema["format"]) {
+		case "email":
+			return "user@example.com"
+		case "date-time":
+			return "2024-01-01T00:00:00Z"
+		case "date":
+			return "2024-01-01"
+		case "uri", "url":
+			return "https://example.com"
+		case "uuid":
+			return "550e8400-e29b-41d4-a716-446655440000"
+		}
+		return "string"
+	case "integer":
+		return 0
+	case "number":
+		return 0.0
+	case "boolean":
+		return false
+	}
+	return nil
+}
+
+func extractOpenAPISecuritySchemes(root map[string]any) map[string]AuthConfig {
+	out := make(map[string]AuthConfig)
+	comp, ok := root["components"].(map[string]any)
+	if !ok {
+		return out
+	}
+	schemes, ok := comp["securitySchemes"].(map[string]any)
+	if !ok {
+		return out
+	}
+	for name, raw := range schemes {
+		sm, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strVal(sm["type"])) {
+		case "http":
+			switch strings.ToLower(strVal(sm["scheme"])) {
+			case "bearer":
+				out[name] = AuthConfig{"type": "bearer", "token": "{{bearerToken}}"}
+			case "basic":
+				out[name] = AuthConfig{"type": "basic", "username": "{{username}}", "password": "{{password}}"}
+			}
+		case "apikey":
+			addTo := "header"
+			if strings.EqualFold(strVal(sm["in"]), "query") {
+				addTo = "query"
+			}
+			out[name] = AuthConfig{"type": "api-key", "key": strVal(sm["name"]), "value": "{{apiKey}}", "addTo": addTo}
+		}
+	}
+	return out
+}
+
+func parseOpenAPIOpAuth(opSec, rootSec any, schemes map[string]AuthConfig) AuthConfig {
+	secVal := opSec
+	if secVal == nil {
+		secVal = rootSec
+	}
+	arr, ok := secVal.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	for _, entry := range arr {
+		if em, ok := entry.(map[string]any); ok {
+			for k := range em {
+				if auth, exists := schemes[k]; exists {
+					return auth
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func parseBruBlocks(content string) map[string]string {
+	blocks := make(map[string]string)
+	var curName string
+	var curBuf strings.Builder
+	depth := 0
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if curName != "" {
+			if trimmed == "}" && depth == 1 {
+				blocks[curName] = strings.TrimSpace(curBuf.String())
+				curName = ""
+				curBuf.Reset()
+				depth = 0
+				continue
+			}
+			for _, ch := range trimmed {
+				switch ch {
+				case '{':
+					depth++
+				case '}':
+					depth--
+				}
+			}
+			curBuf.WriteString(line)
+			curBuf.WriteByte('\n')
+		} else if strings.HasSuffix(trimmed, "{") {
+			name := strings.TrimSpace(strings.TrimSuffix(trimmed, "{"))
+			if name != "" {
+				curName = name
+				curBuf.Reset()
+				depth = 1
+			}
+		}
+	}
+	return blocks
+}
+
+func extractBruField(blockContent, field string) string {
+	for _, line := range strings.Split(blockContent, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, field) {
+			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, field))
+			if strings.HasPrefix(rest, ":") {
+				return strings.TrimSpace(strings.TrimPrefix(rest, ":"))
+			}
+		}
+	}
+	return ""
+}
+
+func parseBruEnvironment(content, fallbackName string) *EnvironmentData {
+	blocks := parseBruBlocks(content)
+	name := extractBruField(blocks["meta"], "name")
+	if name == "" {
+		name = fallbackName
+	}
+	vars := make(map[string]string)
+	for _, line := range strings.Split(blocks["vars"], "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "~") {
+			continue
+		}
+		if k, v, ok := strings.Cut(trimmed, ":"); ok {
+			vars[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	if len(vars) == 0 {
+		return nil
+	}
+	return &EnvironmentData{Name: name, Variables: vars, Secrets: make([]string, 0)}
+}
+
+func parseBruFile(content, fallbackName string) RequestFile {
+	blocks := parseBruBlocks(content)
+	rf := RequestFile{
+		Name:    fallbackName,
+		Method:  "GET",
+		Headers: make(map[string]string),
+	}
+	if n := extractBruField(blocks["meta"], "name"); n != "" {
+		rf.Name = n
+	}
+	for _, m := range []string{"get", "post", "put", "patch", "delete", "head", "options"} {
+		if blk, ok := blocks[m]; ok {
+			rf.Method = strings.ToUpper(m)
+			if u := extractBruField(blk, "url"); u != "" {
+				rf.URL = u
+			} else {
+				for _, line := range strings.Split(blk, "\n") {
+					t := strings.TrimSpace(line)
+					if t != "" && !strings.Contains(t, ":") {
+						rf.URL = t
+						break
+					}
+				}
+			}
+			break
+		}
+	}
+	if hdrBlk, ok := blocks["headers"]; ok {
+		for _, line := range strings.Split(hdrBlk, "\n") {
+			t := strings.TrimSpace(line)
+			if t == "" || strings.HasPrefix(t, "~") {
+				continue
+			}
+			if k, v, ok := strings.Cut(t, ":"); ok {
+				rf.Headers[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			}
+		}
+	}
+	for _, pKey := range []string{"params:query", "query"} {
+		if qBlk, ok := blocks[pKey]; ok {
+			qMap := make(map[string]string)
+			for _, line := range strings.Split(qBlk, "\n") {
+				t := strings.TrimSpace(line)
+				if t == "" || strings.HasPrefix(t, "~") {
+					continue
+				}
+				if k, v, ok := strings.Cut(t, ":"); ok {
+					qMap[strings.TrimSpace(k)] = strings.TrimSpace(v)
+				}
+			}
+			if len(qMap) > 0 {
+				rf.Params = qMap
+			}
+			break
+		}
+	}
+	for _, spec := range []struct{ blk, bType string }{
+		{"body:json", "json"},
+		{"body:xml", "xml"},
+		{"body:text", "raw"},
+		{"body:form-urlencoded", "urlencoded"},
+	} {
+		if c := strings.TrimSpace(blocks[spec.blk]); c != "" {
+			rf.Body = &RequestBodyFile{Type: spec.bType, Content: c}
+			break
+		}
+	}
+	if bBlk, ok := blocks["auth:bearer"]; ok {
+		rf.Auth = AuthConfig{"type": "bearer", "token": extractBruField(bBlk, "token")}
+	} else if bBlk, ok := blocks["auth:basic"]; ok {
+		rf.Auth = AuthConfig{
+			"type":     "basic",
+			"username": extractBruField(bBlk, "username"),
+			"password": extractBruField(bBlk, "password"),
+		}
+	}
+	if s := strings.TrimSpace(blocks["script:pre-request"]); s != "" {
+		rf.PreRequestScript = &s
+	}
+	if s := strings.TrimSpace(blocks["script:post-response"]); s != "" {
+		rf.PostResponseScript = &s
+	}
+	if s := strings.TrimSpace(blocks["tests"]); s != "" {
+		rf.Tests = &s
 	}
 	return rf
 }
@@ -595,6 +1300,12 @@ func (b *MigratedBackend) ImportCollection(ctx context.Context, args ImportColle
 			slug = fmt.Sprintf("request-%d", idx+1)
 		}
 		_ = writeRequestToDisk(filepath.Join(dir, slug+".yaml"), r.File)
+	}
+	for _, env := range parsed.Environments {
+		_ = b.SaveEnvironment(ctx, SaveEnvironmentArgs{
+			CollectionPath: colPath,
+			Env:            env,
+		})
 	}
 	return colPath, nil
 }
@@ -1173,77 +1884,116 @@ type GetMonitorResultsArgs struct {
 	MonitorID string `json:"monitorId"`
 }
 
-func parseCronInterval(expr string) time.Duration {
-	fields := strings.Fields(expr)
-	if len(fields) > 0 && strings.HasPrefix(fields[0], "*/") {
-		if n, err := strconv.Atoi(strings.TrimPrefix(fields[0], "*/")); err == nil && n > 0 {
-			return time.Duration(n) * time.Minute
-		}
+var apiarkCronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+var apiarkCron6Parser = cron.NewParser(cron.SecondOptional | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
+
+func parseCronSchedule(expr string) (cron.Schedule, error) {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return nil, fmt.Errorf("cron expression is empty")
 	}
-	return 5 * time.Minute
+	if sched, err := apiarkCronParser.Parse(trimmed); err == nil {
+		return sched, nil
+	}
+	return apiarkCron6Parser.Parse(trimmed)
 }
 
-func (b *MigratedBackend) startMonitorLoop(h *monitorHandle) {
+func (b *MigratedBackend) startMonitorLoop(h *monitorHandle, sched cron.Schedule) {
 	stopCh := make(chan struct{})
 	h.stopCh = stopCh
-	interval := parseCronInterval(h.config.CronExpression)
 	id := h.status.ID
 	cfg := h.config
 
 	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
 		for {
+			now := time.Now().UTC()
+			next := sched.Next(now)
+			wait := next.Sub(now)
+			if wait < time.Second {
+				wait = time.Second
+			}
+			timer := time.NewTimer(wait)
 			select {
 			case <-stopCh:
+				timer.Stop()
 				return
-			case <-ticker.C:
-				summary, err := b.RunCollectionCommand(context.Background(), RunCollectionCommandArgs{
-					Config: RunConfig{
-						CollectionPath:  cfg.CollectionPath,
-						FolderPath:      cfg.FolderPath,
-						EnvironmentName: cfg.EnvironmentName,
-						Iterations:      1,
-					},
-				})
-				statusStr := "pass"
-				var errPtr *string
-				if err != nil {
-					statusStr = "fail"
-					s := err.Error()
-					errPtr = &s
-				} else if summary.TotalFailed > 0 {
-					statusStr = "fail"
-				}
-				now := utcNowRFC3339()
-				b.monitorMu.Lock()
-				b.nextMonResID++
-				res := MonitorResult{
-					ID:            b.nextMonResID,
-					MonitorID:     id,
-					Timestamp:     now,
-					TotalRequests: summary.TotalRequests,
-					TotalPassed:   summary.TotalPassed,
-					TotalFailed:   summary.TotalFailed,
-					TotalTimeMs:   summary.TotalTimeMs,
-					Status:        statusStr,
-					Error:         errPtr,
-				}
-				b.monitorRes[id] = append([]MonitorResult{res}, b.monitorRes[id]...)
-				if cur, ok := b.monitors[id]; ok {
-					cur.status.RunCount++
-					cur.status.LastRun = &now
-					cur.status.LastStatus = &statusStr
-				}
-				b.monitorMu.Unlock()
+			case <-timer.C:
+			}
 
-				b.emit("monitor:result:"+id, res)
-				if statusStr == "fail" && cfg.NotifyOnFailure {
+			summary, err := b.RunCollectionCommand(context.Background(), RunCollectionCommandArgs{
+				Config: RunConfig{
+					CollectionPath:  cfg.CollectionPath,
+					FolderPath:      cfg.FolderPath,
+					EnvironmentName: cfg.EnvironmentName,
+					Iterations:      1,
+				},
+			})
+			statusStr := "pass"
+			var errPtr *string
+			if err != nil {
+				statusStr = "fail"
+				s := err.Error()
+				errPtr = &s
+			} else if summary.TotalFailed > 0 {
+				statusStr = "fail"
+			}
+			ts := utcNowRFC3339()
+			res := MonitorResult{
+				MonitorID:     id,
+				Timestamp:     ts,
+				TotalRequests: summary.TotalRequests,
+				TotalPassed:   summary.TotalPassed,
+				TotalFailed:   summary.TotalFailed,
+				TotalTimeMs:   summary.TotalTimeMs,
+				Status:        statusStr,
+				Error:         errPtr,
+			}
+			if b.historyDB != nil {
+				if rowID, dbErr := b.historyDB.InsertMonitorResult(res); dbErr == nil {
+					res.ID = rowID
+				}
+			}
+
+			b.monitorMu.Lock()
+			if res.ID == 0 {
+				b.nextMonResID++
+				res.ID = b.nextMonResID
+			}
+			b.monitorRes[id] = append([]MonitorResult{res}, b.monitorRes[id]...)
+			if cur, ok := b.monitors[id]; ok {
+				cur.status.RunCount++
+				cur.status.LastRun = &ts
+				cur.status.LastStatus = &statusStr
+			}
+			b.monitorMu.Unlock()
+
+			b.emit("monitor:result:"+id, res)
+			if statusStr == "fail" {
+				if cfg.NotifyOnFailure {
 					b.emit("monitor:failure", map[string]any{
 						"monitorId": id,
 						"name":      cfg.Name,
 						"failed":    summary.TotalFailed,
+						"timestamp": ts,
 					})
+				}
+				if cfg.WebhookURL != nil && strings.TrimSpace(*cfg.WebhookURL) != "" {
+					webhookURL := strings.TrimSpace(*cfg.WebhookURL)
+					payload, _ := json.Marshal(map[string]any{
+						"monitor":       cfg.Name,
+						"monitorId":     id,
+						"status":        "fail",
+						"timestamp":     ts,
+						"totalRequests": res.TotalRequests,
+						"totalFailed":   res.TotalFailed,
+					})
+					go func(u string, body []byte) {
+						client := &http.Client{Timeout: 10 * time.Second}
+						resp, wErr := client.Post(u, "application/json", bytes.NewReader(body))
+						if wErr == nil {
+							_ = resp.Body.Close()
+						}
+					}(webhookURL, payload)
 				}
 			}
 		}
@@ -1251,6 +2001,10 @@ func (b *MigratedBackend) startMonitorLoop(h *monitorHandle) {
 }
 
 func (b *MigratedBackend) CreateMonitor(_ context.Context, args CreateMonitorArgs) (MonitorStatus, error) {
+	sched, err := parseCronSchedule(args.Config.CronExpression)
+	if err != nil {
+		return MonitorStatus{}, fmt.Errorf("invalid cron expression %q: %w", args.Config.CronExpression, err)
+	}
 	id := newUUID()
 	st := MonitorStatus{
 		ID:             id,
@@ -1264,7 +2018,7 @@ func (b *MigratedBackend) CreateMonitor(_ context.Context, args CreateMonitorArg
 	b.monitors[id] = h
 	b.monitorRes[id] = make([]MonitorResult, 0)
 	b.monitorMu.Unlock()
-	b.startMonitorLoop(h)
+	b.startMonitorLoop(h, sched)
 	return st, nil
 }
 
@@ -1297,8 +2051,13 @@ func (b *MigratedBackend) ToggleMonitor(_ context.Context, args ToggleMonitorArg
 			h.stopCh = nil
 		}
 	} else {
+		sched, err := parseCronSchedule(h.config.CronExpression)
+		if err != nil {
+			b.monitorMu.Unlock()
+			return MonitorStatus{}, err
+		}
 		h.status.Enabled = true
-		b.startMonitorLoop(h)
+		b.startMonitorLoop(h, sched)
 	}
 	st := h.status
 	b.monitorMu.Unlock()
@@ -1316,6 +2075,11 @@ func (b *MigratedBackend) ListMonitors(_ context.Context) ([]MonitorStatus, erro
 }
 
 func (b *MigratedBackend) GetMonitorResults(_ context.Context, args GetMonitorResultsArgs) ([]MonitorResult, error) {
+	if b.historyDB != nil {
+		if list, err := b.historyDB.ListMonitorResults(args.MonitorID, 100); err == nil && len(list) > 0 {
+			return list, nil
+		}
+	}
 	b.monitorMu.Lock()
 	defer b.monitorMu.Unlock()
 	list := b.monitorRes[args.MonitorID]

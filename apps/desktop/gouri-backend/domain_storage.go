@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/url"
 	"os"
@@ -306,47 +307,13 @@ func (b *MigratedBackend) GetResolvedVariables(ctx context.Context, args GetReso
 	return resolved, nil
 }
 
-// ── History ──
-
-func (b *MigratedBackend) historyFilePath() string {
-	return filepath.Join(b.apiarkDir, "history.json")
-}
-
-func (b *MigratedBackend) loadHistoryFromDisk() {
-	b.historyMu.Lock()
-	defer b.historyMu.Unlock()
-	b.history = make([]HistoryEntry, 0)
-	data, err := os.ReadFile(b.historyFilePath())
-	if err != nil {
-		return
-	}
-	var entries []HistoryEntry
-	if json.Unmarshal(data, &entries) == nil {
-		b.history = entries
-		for _, e := range entries {
-			if e.ID >= b.nextHist {
-				b.nextHist = e.ID
-			}
-		}
-	}
-}
-
-func (b *MigratedBackend) saveHistoryLocked() {
-	if len(b.history) > 1000 {
-		b.history = b.history[:1000]
-	}
-	if data, err := json.Marshal(b.history); err == nil {
-		_ = atomicWriteFile(b.historyFilePath(), data, 0o644)
-	}
-}
+// ── History (SQLite data.db) ──
 
 func (b *MigratedBackend) recordHistory(entry HistoryEntry) {
-	b.historyMu.Lock()
-	defer b.historyMu.Unlock()
-	b.nextHist++
-	entry.ID = b.nextHist
-	b.history = append([]HistoryEntry{entry}, b.history...)
-	b.saveHistoryLocked()
+	if b.historyDB == nil {
+		return
+	}
+	_, _ = b.historyDB.Insert(entry)
 }
 
 type GetHistoryArgs struct {
@@ -355,8 +322,6 @@ type GetHistoryArgs struct {
 }
 
 func (b *MigratedBackend) GetHistory(_ context.Context, args GetHistoryArgs) ([]HistoryEntry, error) {
-	b.historyMu.Lock()
-	defer b.historyMu.Unlock()
 	limit := 100
 	if args.Limit != nil && *args.Limit > 0 {
 		limit = *args.Limit
@@ -365,16 +330,10 @@ func (b *MigratedBackend) GetHistory(_ context.Context, args GetHistoryArgs) ([]
 	if args.Offset != nil && *args.Offset > 0 {
 		offset = *args.Offset
 	}
-	if offset >= len(b.history) {
+	if b.historyDB == nil {
 		return make([]HistoryEntry, 0), nil
 	}
-	end := offset + limit
-	if end > len(b.history) {
-		end = len(b.history)
-	}
-	out := make([]HistoryEntry, end-offset)
-	copy(out, b.history[offset:end])
-	return out, nil
+	return b.historyDB.List(limit, offset)
 }
 
 type SearchHistoryArgs struct {
@@ -382,26 +341,17 @@ type SearchHistoryArgs struct {
 }
 
 func (b *MigratedBackend) SearchHistory(_ context.Context, args SearchHistoryArgs) ([]HistoryEntry, error) {
-	b.historyMu.Lock()
-	defer b.historyMu.Unlock()
-	q := strings.ToLower(strings.TrimSpace(args.Query))
-	out := make([]HistoryEntry, 0)
-	for _, e := range b.history {
-		if q == "" || strings.Contains(strings.ToLower(e.URL), q) ||
-			strings.Contains(strings.ToLower(e.Method), q) ||
-			(e.RequestName != nil && strings.Contains(strings.ToLower(*e.RequestName), q)) {
-			out = append(out, e)
-		}
+	if b.historyDB == nil {
+		return make([]HistoryEntry, 0), nil
 	}
-	return out, nil
+	return b.historyDB.Search(strings.TrimSpace(args.Query), 100)
 }
 
 func (b *MigratedBackend) ClearHistory(_ context.Context) error {
-	b.historyMu.Lock()
-	defer b.historyMu.Unlock()
-	b.history = make([]HistoryEntry, 0)
-	b.saveHistoryLocked()
-	return nil
+	if b.historyDB == nil {
+		return nil
+	}
+	return b.historyDB.Clear()
 }
 
 type DeleteHistoryEntryArgs struct {
@@ -409,52 +359,13 @@ type DeleteHistoryEntryArgs struct {
 }
 
 func (b *MigratedBackend) DeleteHistoryEntry(_ context.Context, args DeleteHistoryEntryArgs) error {
-	b.historyMu.Lock()
-	defer b.historyMu.Unlock()
-	filtered := make([]HistoryEntry, 0, len(b.history))
-	for _, e := range b.history {
-		if e.ID != args.ID {
-			filtered = append(filtered, e)
-		}
+	if b.historyDB == nil {
+		return nil
 	}
-	b.history = filtered
-	b.saveHistoryLocked()
-	return nil
+	return b.historyDB.Delete(args.ID)
 }
 
-// ── Audit Log ──
-
-func (b *MigratedBackend) auditFilePath() string {
-	return filepath.Join(b.apiarkDir, "audit.json")
-}
-
-func (b *MigratedBackend) loadAuditFromDisk() {
-	b.auditMu.Lock()
-	defer b.auditMu.Unlock()
-	b.auditLogs = make([]AuditEntry, 0)
-	data, err := os.ReadFile(b.auditFilePath())
-	if err != nil {
-		return
-	}
-	var entries []AuditEntry
-	if json.Unmarshal(data, &entries) == nil {
-		b.auditLogs = entries
-		for _, e := range entries {
-			if e.ID >= b.nextAudit {
-				b.nextAudit = e.ID
-			}
-		}
-	}
-}
-
-func (b *MigratedBackend) saveAuditLocked() {
-	if len(b.auditLogs) > 2000 {
-		b.auditLogs = b.auditLogs[:2000]
-	}
-	if data, err := json.Marshal(b.auditLogs); err == nil {
-		_ = atomicWriteFile(b.auditFilePath(), data, 0o644)
-	}
-}
+// ── Audit Log (SQLite audit.db) ──
 
 type AuditGetLogsArgs struct {
 	Limit  *int `json:"limit"`
@@ -462,8 +373,6 @@ type AuditGetLogsArgs struct {
 }
 
 func (b *MigratedBackend) AuditGetLogs(_ context.Context, args AuditGetLogsArgs) ([]AuditEntry, error) {
-	b.auditMu.Lock()
-	defer b.auditMu.Unlock()
 	limit := 100
 	if args.Limit != nil && *args.Limit > 0 {
 		limit = *args.Limit
@@ -472,24 +381,17 @@ func (b *MigratedBackend) AuditGetLogs(_ context.Context, args AuditGetLogsArgs)
 	if args.Offset != nil && *args.Offset > 0 {
 		offset = *args.Offset
 	}
-	if offset >= len(b.auditLogs) {
+	if b.auditDB == nil {
 		return make([]AuditEntry, 0), nil
 	}
-	end := offset + limit
-	if end > len(b.auditLogs) {
-		end = len(b.auditLogs)
-	}
-	out := make([]AuditEntry, end-offset)
-	copy(out, b.auditLogs[offset:end])
-	return out, nil
+	return b.auditDB.List(limit, offset)
 }
 
 func (b *MigratedBackend) AuditClear(_ context.Context) error {
-	b.auditMu.Lock()
-	defer b.auditMu.Unlock()
-	b.auditLogs = make([]AuditEntry, 0)
-	b.saveAuditLocked()
-	return nil
+	if b.auditDB == nil {
+		return nil
+	}
+	return b.auditDB.Clear()
 }
 
 type AuditLogActionArgs struct {
@@ -499,49 +401,99 @@ type AuditLogActionArgs struct {
 }
 
 func (b *MigratedBackend) AuditLogAction(_ context.Context, args AuditLogActionArgs) error {
-	b.auditMu.Lock()
-	defer b.auditMu.Unlock()
-	b.nextAudit++
+	if b.auditDB == nil {
+		return nil
+	}
 	det := ""
 	if args.Detail != nil {
 		det = *args.Detail
 	}
-	b.auditLogs = append([]AuditEntry{{
-		ID:        b.nextAudit,
-		Action:    args.Action,
-		Target:    args.Target,
-		Detail:    det,
-		Timestamp: utcNowRFC3339(),
-	}}, b.auditLogs...)
-	b.saveAuditLocked()
-	return nil
+	_, err := b.auditDB.Insert(args.Action, args.Target, det, utcNowRFC3339())
+	return err
 }
 
-// ── Cookie Jar ──
+// ── Cookie Jar (with optional disk persistence) ──
 
-func (b *MigratedBackend) storeCookie(collectionPath string, entry CookieJarEntry) {
+func (b *MigratedBackend) cookieFilePath(collectionPath string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(collectionPath))
+	return filepath.Join(b.apiarkDir, "cookies", fmt.Sprintf("%016x.json", h.Sum64()))
+}
+
+func (b *MigratedBackend) loadCookiesFromDiskIfUnloaded(collectionPath string) {
+	if collectionPath == "" {
+		return
+	}
 	b.cookieMu.Lock()
-	defer b.cookieMu.Unlock()
+	_, exists := b.cookies[collectionPath]
+	b.cookieMu.Unlock()
+	if exists {
+		return
+	}
+	data, err := os.ReadFile(b.cookieFilePath(collectionPath))
+	if err != nil {
+		return
+	}
+	var loaded []CookieJarEntry
+	if json.Unmarshal(data, &loaded) == nil {
+		b.cookieMu.Lock()
+		if _, stillMissing := b.cookies[collectionPath]; !stillMissing {
+			b.cookies[collectionPath] = loaded
+		}
+		b.cookieMu.Unlock()
+	}
+}
+
+func (b *MigratedBackend) saveCookiesToDisk(collectionPath string) error {
+	if collectionPath == "" {
+		return nil
+	}
+	b.cookieMu.Lock()
+	list := append([]CookieJarEntry(nil), b.cookies[collectionPath]...)
+	b.cookieMu.Unlock()
+	data, err := jsonMarshalPretty(list)
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(b.cookieFilePath(collectionPath), data, 0o600)
+}
+
+func (b *MigratedBackend) storeCookie(collectionPath string, entry CookieJarEntry, persist bool) {
+	b.loadCookiesFromDiskIfUnloaded(collectionPath)
+	b.cookieMu.Lock()
 	list := b.cookies[collectionPath]
+	replaced := false
 	for i := range list {
 		if list[i].Name == entry.Name && list[i].Domain == entry.Domain && list[i].Path == entry.Path {
 			list[i] = entry
 			b.cookies[collectionPath] = list
-			return
+			replaced = true
+			break
 		}
 	}
-	b.cookies[collectionPath] = append(list, entry)
+	if !replaced {
+		b.cookies[collectionPath] = append(list, entry)
+	}
+	b.cookieMu.Unlock()
+	if persist {
+		_ = b.saveCookiesToDisk(collectionPath)
+	}
 }
 
 func (b *MigratedBackend) matchingCookies(collectionPath string, u *url.URL) []CookieJarEntry {
+	b.loadCookiesFromDiskIfUnloaded(collectionPath)
 	b.cookieMu.Lock()
 	defer b.cookieMu.Unlock()
 	host := strings.ToLower(u.Hostname())
+	reqPath := u.Path
+	if reqPath == "" {
+		reqPath = "/"
+	}
 	out := make([]CookieJarEntry, 0)
 	for _, c := range b.cookies[collectionPath] {
 		dom := strings.TrimPrefix(strings.ToLower(c.Domain), ".")
 		if host == dom || strings.HasSuffix(host, "."+dom) {
-			if c.Path == "" || strings.HasPrefix(u.Path, c.Path) {
+			if c.Path == "" || strings.HasPrefix(reqPath, c.Path) {
 				out = append(out, c)
 			}
 		}
@@ -554,6 +506,7 @@ type GetCookieJarArgs struct {
 }
 
 func (b *MigratedBackend) GetCookieJar(_ context.Context, args GetCookieJarArgs) ([]CookieJarEntry, error) {
+	b.loadCookiesFromDiskIfUnloaded(args.CollectionPath)
 	b.cookieMu.Lock()
 	defer b.cookieMu.Unlock()
 	list := b.cookies[args.CollectionPath]
@@ -569,8 +522,8 @@ type DeleteCookieArgs struct {
 }
 
 func (b *MigratedBackend) DeleteCookie(_ context.Context, args DeleteCookieArgs) error {
+	b.loadCookiesFromDiskIfUnloaded(args.CollectionPath)
 	b.cookieMu.Lock()
-	defer b.cookieMu.Unlock()
 	list := b.cookies[args.CollectionPath]
 	out := make([]CookieJarEntry, 0, len(list))
 	for _, c := range list {
@@ -579,6 +532,10 @@ func (b *MigratedBackend) DeleteCookie(_ context.Context, args DeleteCookieArgs)
 		}
 	}
 	b.cookies[args.CollectionPath] = out
+	b.cookieMu.Unlock()
+	if _, err := os.Stat(b.cookieFilePath(args.CollectionPath)); err == nil {
+		_ = b.saveCookiesToDisk(args.CollectionPath)
+	}
 	return nil
 }
 
@@ -588,8 +545,9 @@ type ClearCookieJarArgs struct {
 
 func (b *MigratedBackend) ClearCookieJar(_ context.Context, args ClearCookieJarArgs) error {
 	b.cookieMu.Lock()
-	defer b.cookieMu.Unlock()
 	delete(b.cookies, args.CollectionPath)
+	b.cookieMu.Unlock()
+	_ = os.Remove(b.cookieFilePath(args.CollectionPath))
 	return nil
 }
 
@@ -718,7 +676,9 @@ func (b *MigratedBackend) ExportAppState(_ context.Context, args ExportAppStateA
 	addIfExists("settings.json")
 	addIfExists("state.json")
 	if args.IncludeHistory {
-		addIfExists("history.json")
+		if b.historyDB != nil {
+			_ = b.historyDB.Checkpoint()
+		}
 		addIfExists("data.db")
 	}
 	return ExportSummary{Path: args.OutputPath, FilesIncluded: included}, nil
@@ -748,7 +708,7 @@ func (b *MigratedBackend) ImportAppState(_ context.Context, args ImportAppStateA
 			continue
 		}
 		switch zf.Name {
-		case "settings.json", "state.json", "data.db":
+		case "settings.json", "state.json":
 			_ = atomicWriteFile(filepath.Join(b.apiarkDir, zf.Name), data, 0o644)
 			restored = append(restored, zf.Name)
 			if zf.Name == "settings.json" {
@@ -756,13 +716,33 @@ func (b *MigratedBackend) ImportAppState(_ context.Context, args ImportAppStateA
 				b.settings = loadSettingsFile(filepath.Join(b.apiarkDir, "settings.json"))
 				b.settingsMu.Unlock()
 			}
+		case "data.db":
+			dbPath := filepath.Join(b.apiarkDir, "data.db")
+			if b.historyDB != nil {
+				_ = b.historyDB.Close()
+			}
+			_ = os.Remove(dbPath + "-wal")
+			_ = os.Remove(dbPath + "-shm")
+			if err := atomicWriteFile(dbPath, data, 0o644); err == nil {
+				if hdb, oErr := openHistoryDB(dbPath); oErr == nil {
+					b.historyDB = hdb
+					if entries, lErr := hdb.List(10000, 0); lErr == nil {
+						s := fmt.Sprintf("%d entries", len(entries))
+						histSummary = &s
+					}
+				}
+				restored = append(restored, "data.db")
+			}
 		case "history.json":
-			_ = atomicWriteFile(b.historyFilePath(), data, 0o644)
-			b.loadHistoryFromDisk()
-			b.historyMu.Lock()
-			s := fmt.Sprintf("%d entries", len(b.history))
-			b.historyMu.Unlock()
-			histSummary = &s
+			var entries []HistoryEntry
+			if json.Unmarshal(data, &entries) == nil && b.historyDB != nil {
+				for _, e := range entries {
+					e.RequestJSON = redactSecrets(e.RequestJSON)
+					_, _ = b.historyDB.Insert(e)
+				}
+				s := fmt.Sprintf("%d entries", len(entries))
+				histSummary = &s
+			}
 			restored = append(restored, zf.Name)
 		}
 	}
