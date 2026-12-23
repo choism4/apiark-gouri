@@ -408,25 +408,12 @@ function UpdateSection({
     } catch { /* ignore */ }
   };
 
+  // This port does not update itself, see its release page.
   const checkForUpdates = async () => {
     setChecking(true);
-    setUpdateStatus(null);
-    setPendingUpdate(null);
-    try {
-      const { check } = await import("@tauri-apps/plugin-updater");
-      const result = await check();
-      if (result) {
-        setPendingUpdate(result);
-        setUpdateStatus(`Update available: v${result.version}`);
-      } else {
-        setUpdateStatus("You're up to date!");
-      }
-      loadBackups();
-    } catch (e) {
-      setUpdateStatus(`Check failed: ${e}`);
-    } finally {
-      setChecking(false);
-    }
+    await loadBackups();
+    setUpdateStatus("New versions are on https://github.com/choism4/apiark-gouri/releases");
+    setChecking(false);
   };
 
   const installUpdate = async () => {
