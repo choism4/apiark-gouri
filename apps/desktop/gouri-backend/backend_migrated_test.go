@@ -32,7 +32,7 @@ func TestDifferentialAll117CommandsRegistered(t *testing.T) {
 		t.Fatalf("expected 117 MigratedCommands, got %d", len(MigratedCommands))
 	}
 	r := ipc.NewRouter()
-	b := NewMigratedBackend(t.TempDir())
+	b := newTestBackend(t, t.TempDir())
 	if err := RegisterMigratedCommands(r, b); err != nil {
 		t.Fatalf("RegisterMigratedCommands failed: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestDifferentialHTTPAndGojaScripting(t *testing.T) {
 	defer srv.Close()
 
 	r := ipc.NewRouter()
-	b := NewMigratedBackend(t.TempDir())
+	b := newTestBackend(t, t.TempDir())
 	if err := RegisterMigratedCommands(r, b); err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestDifferentialHTTPAndGojaScripting(t *testing.T) {
 func TestDifferentialCollectionsEnvsCurlMockProxyGit(t *testing.T) {
 	tmp := t.TempDir()
 	r := ipc.NewRouter()
-	b := NewMigratedBackend(filepath.Join(tmp, ".apiark"))
+	b := newTestBackend(t, filepath.Join(tmp, ".apiark"))
 	if err := RegisterMigratedCommands(r, b); err != nil {
 		t.Fatal(err)
 	}

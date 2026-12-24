@@ -83,7 +83,7 @@ service EchoService {
 		t.Fatal(err)
 	}
 
-	b := NewMigratedBackend(t.TempDir())
+	b := newTestBackend(t, t.TempDir())
 	var eventsMu sync.Mutex
 	var events []map[string]any
 	b.setEmitter(func(event string, payload any) {
@@ -344,7 +344,7 @@ func TestHardeningNTLMHandshakeNoBasicAuthLeakage(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	b := NewMigratedBackend(t.TempDir())
+	b := newTestBackend(t, t.TempDir())
 	resp, err := b.SendRequest(context.Background(), SendRequestArgs{
 		Params: SendRequestParams{
 			Method: "GET",
@@ -386,7 +386,7 @@ func TestHardeningHistoryRedactionAndSQLitePersistence(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	b := NewMigratedBackend(dir)
+	b := newTestBackend(t, dir)
 	defer b.historyDB.Close()
 	defer b.auditDB.Close()
 
@@ -476,7 +476,7 @@ func TestHardeningHistoryRedactionAndSQLitePersistence(t *testing.T) {
 }
 
 func TestHardeningReadFullResponsePathTraversalRejected(t *testing.T) {
-	b := NewMigratedBackend(t.TempDir())
+	b := newTestBackend(t, t.TempDir())
 	respDir := b.responseTempDir()
 	if err := os.MkdirAll(respDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -517,7 +517,7 @@ func TestHardeningCapabilitiesAndSecurityBoundaries(t *testing.T) {
 	policy := buildApiArkIPCPolicy(false)
 	router := ipc.NewRouter()
 	router.SetPolicy(policy)
-	b := NewMigratedBackend(apiarkDir)
+	b := newTestBackend(t, apiarkDir)
 	if err := RegisterMigratedCommands(router, b); err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +633,7 @@ exports.postResponse = function(ctx) {
 };
 `), 0o644)
 
-	b := NewMigratedBackend(apiarkDir)
+	b := newTestBackend(t, apiarkDir)
 
 	// 1. Pre-request error MUST abort HTTP execution
 	_, err := b.SendRequestWithScripts(context.Background(), SendRequestWithScriptsArgs{
@@ -734,7 +734,7 @@ func TestHardeningCollectionDefaultsAndCookiePersistence(t *testing.T) {
 
 	apiarkDir := t.TempDir()
 	colDir := filepath.Join(t.TempDir(), "col")
-	b := NewMigratedBackend(apiarkDir)
+	b := newTestBackend(t, apiarkDir)
 	if _, err := b.CreateCollection(context.Background(), CreateCollectionArgs{ParentDir: filepath.Dir(colDir), Name: "col"}); err != nil {
 		t.Fatal(err)
 	}
@@ -761,7 +761,7 @@ func TestHardeningCollectionDefaultsAndCookiePersistence(t *testing.T) {
 	}
 
 	// New backend instance loads persisted cookie from disk and sends it
-	b2 := NewMigratedBackend(apiarkDir)
+	b2 := newTestBackend(t, apiarkDir)
 	if _, err := b2.SendRequest(context.Background(), SendRequestArgs{
 		Params:         SendRequestParams{Method: "GET", URL: srv.URL},
 		CollectionPath: &colDir,
@@ -796,7 +796,7 @@ func TestHardeningOAuthStateProxyPassthroughCronAndImporters(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	b := NewMigratedBackend(t.TempDir())
+	b := newTestBackend(t, t.TempDir())
 	st, err := b.ProxyStart(context.Background(), ProxyStartArgs{Port: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -962,7 +962,7 @@ func TestHardeningWebSocketAcceptAndFragmentation(t *testing.T) {
 		_, _ = conn.Write([]byte{0x88, 0})
 	}()
 
-	b := NewMigratedBackend(t.TempDir())
+	b := newTestBackend(t, t.TempDir())
 	msgCh := make(chan string, 4)
 	b.setEmitter(func(event string, payload any) {
 		if event == "ws:message" {

@@ -159,7 +159,7 @@ func spawnConPTY(cols, rows uint16, cwd string) (*ptySession, error) {
 
 	if err := attrList.Update(
 		procThreadAttributePseudoConsole,
-		unsafe.Pointer(hpc),
+		*(*unsafe.Pointer)(unsafe.Pointer(&hpc)), // the handle itself, not its address
 		unsafe.Sizeof(hpc),
 	); err != nil {
 		_, _, _ = procClosePseudoConsole.Call(uintptr(hpc))

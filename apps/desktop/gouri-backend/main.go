@@ -20,7 +20,6 @@ import (
 	"github.com/choism4/gouri/pkg/plugin"
 	"github.com/choism4/gouri/pkg/plugin/deep_link"
 	"github.com/choism4/gouri/pkg/plugin/notification"
-	"github.com/choism4/gouri/pkg/plugin/updater"
 	"github.com/choism4/gouri/pkg/plugin/window_state"
 	"github.com/choism4/gouri/pkg/protocol"
 	gourirt "github.com/choism4/gouri/pkg/runtime"
@@ -315,19 +314,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	var protoOpts []protocol.RouterOption
-	var localRoots []string
-	if strings.TrimSpace(backend.apiarkDir) != "" {
-		localRoots = append(localRoots, backend.apiarkDir)
-	}
-	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
-		localRoots = append(localRoots, tmpDir)
-	}
-	if len(localRoots) > 0 {
-		protoOpts = append(protoOpts, protocol.WithLocalFileRoot(localRoots...))
-	}
-
-	protoRouter, err := protocol.NewFromConfig(cfg, false, binaries, protoOpts...)
+	protoRouter, err := newProtocolRouter(cfg, binaries)
 	if err != nil {
 		logger.Error("protocol_router_failed", "error", err.Error())
 		os.Exit(1)
@@ -423,24 +410,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	if cfg.Plugins != nil && cfg.Plugins.Updater != nil {
-		updaterOpts := []updater.Option{
-			updater.WithApp(app),
-			updater.WithConfig(updater.Config{
-				Endpoints:      cfg.Plugins.Updater.Endpoints,
-				PublicKey:      cfg.Plugins.Updater.PubKey,
-				CurrentVersion: cfg.Version,
-			}),
-		}
-		if bundlePath := updater.CurrentAppBundlePath(); bundlePath != "" {
-			updaterOpts = append(updaterOpts, updater.WithInstaller(updater.NewBundleInstaller(bundlePath, true)))
-		}
-		updaterPlugin := updater.New(updaterOpts...)
-		if err := updaterPlugin.RegisterOnRouter(router); err != nil {
-			logger.Error("register_updater_plugin_failed", "error", err.Error())
-			os.Exit(1)
-		}
-	}
+	// No updater: the servers of the original project would offer the original
+	// application. New versions of this port are on its own release page.
 
 	wsPlugin := window_state.New(
 		window_state.WithAppIdentifier(cfg.Identifier),
@@ -520,6 +491,12 @@ func main() {
 		logger.Error("smoke_failed", "error", "smoke test exited before smoke.pass was recorded")
 		os.Exit(1)
 	}
+}
+
+// newProtocolRouter serves the files of the application. The page shows no file
+// of the computer by its address: it reads and saves files with commands.
+func newProtocolRouter(cfg core.Config, binaries *ipc.BinaryRegistry) (*protocol.Router, error) {
+	return protocol.NewFromConfig(cfg, false, binaries)
 }
 
 func hasSmokeTestArg(args []string) bool {

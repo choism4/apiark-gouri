@@ -63,14 +63,9 @@ func buildApiArkIPCPolicy(includeHarnessCmds bool) *ipc.IPCPolicy {
 		DefaultDeny: true,
 		Rules: []ipc.CapabilityRule{
 			{
-				ID:      "main-window",
-				Windows: []string{"main", "window-*"},
-				AllowedOrigins: []string{
-					"gouri://localhost",
-					"gouri://*",
-					"http://localhost:*",
-					"http://127.0.0.1:*",
-				},
+				ID:                "main-window",
+				Windows:           []string{"main", "window-*"},
+				Local:             true,
 				AllowedCommands:   allowedCmds,
 				DeniedCommands:    []string{"plugin:process|*", "plugin:clipboard|*", "plugin:shell|execute"},
 				AllowGlobalBridge: true,

@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/Azure/go-ntlmssp v0.1.1
 	github.com/bufbuild/protocompile v0.14.1
-	github.com/choism4/gouri v0.4.0
+	github.com/choism4/gouri v0.5.0
 	github.com/dop251/goja v0.0.0-20261203221755-2444fb574d84
 	github.com/robfig/cron/v3 v3.0.1
 	golang.org/x/sys v0.50.0

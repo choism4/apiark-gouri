@@ -4,8 +4,8 @@ github.com/Masterminds/semver/v3 v3.5.0 h1:kQceYJfbupGfZOKZQg0kou0DgAKhzDg2NZPAw
 github.com/Masterminds/semver/v3 v3.5.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
 github.com/bufbuild/protocompile v0.14.1 h1:iA73zAf/fyljNjQKwYzUHD6AD4R8KMasmwa/FBatYVw=
 github.com/bufbuild/protocompile v0.14.1/go.mod h1:ppVdAIhbr2H8asPk6k4pY7t9zB1OU5DoEw9xY/FUi1c=
-github.com/choism4/gouri v0.4.0 h1:MZ1ji5JvrZTAO0cE3ohyUe25lMuYOeshQ7UnJEMt6o0=
-github.com/choism4/gouri v0.4.0/go.mod h1:57iD+A1shjK6rctsFER/HkLWfGnvSSET9keeH2absmk=
+github.com/choism4/gouri v0.5.0 h1:jrz5qBeE9rM3sgwUZsZ1yZ1Cf7gduPFC+lmZno1eZUM=
+github.com/choism4/gouri v0.5.0/go.mod h1:57iD+A1shjK6rctsFER/HkLWfGnvSSET9keeH2absmk=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/dlclark/regexp2/v2 v2.11.0 h1:z5uRPHav+eTVpoffDSuUP2KPS4f1ONZaPDK73S8HA0w=
